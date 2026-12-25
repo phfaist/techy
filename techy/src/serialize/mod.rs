@@ -474,8 +474,16 @@
 //!   bridge's policy errors and shape mismatches, and the nesting bound.
 //!
 //! Every value read is bounded in nesting depth ([`SerialValue::MAX_NESTING_DEPTH`],
-//! checked before any value is walked), and every nested call is bounded in descent, so
-//! that no input — malformed or malicious — can exhaust the stack.
+//! checked before any value is walked), and every nested call is bounded in descent.
+//! Neither bound limits a chain of entries in which each entry refers to an earlier one:
+//! each entry is read in its own turn, no read is nested in another, and the serialized
+//! data decides the length of the chain. The objects read from such a chain hold one
+//! another. The crate's own types that form such chains release them one object after
+//! the other, never each object inside the release of the one that holds it: a
+//! [`Source`](crate::source::Source) does so for its provenance chain. So no input —
+//! malformed or malicious — can exhaust the stack through the crate's own types. A type
+//! that an implementer adds, and that can hold another object of its own kind, needs the
+//! same care: the session does not bound the length of such a chain.
 //!
 //! No public item of this module panics on serialized input, or on any object the
 //! parser or the node builder produced. The one panic reachable through it is the
