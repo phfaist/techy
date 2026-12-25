@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "techy"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hashbrown",
  "postcard",
@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "techy-derive"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "proc-macro2",
  "quote",
