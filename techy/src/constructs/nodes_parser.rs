@@ -1633,7 +1633,7 @@ where
 /// The expected close takes precedence, then the delimiter table — the same priority the
 /// tokenizer applies in
 /// [`scan_group_delimiter`](crate::core::token::scan_group_delimiter).
-fn group_close_type<L: Lang>(state: &ParsingState<L>, delim: &str) -> Option<L::GroupTypeId> {
+pub(super) fn group_close_type<L: Lang>(state: &ParsingState<L>, delim: &str) -> Option<L::GroupTypeId> {
     if let Some(rule) = state.rules().expecting_group_close() {
         if rule.close == delim {
             return Some(rule.group_type);

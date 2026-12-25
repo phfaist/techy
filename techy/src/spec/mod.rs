@@ -36,7 +36,9 @@
 mod callable;
 mod structure;
 
-pub use callable::{CallableSpec, FrameRole, IntoCallableSpec, StdCallableSpec};
+pub use callable::{
+    CallableSpec, FrameRole, IntoCallableSpec, StandaloneArgumentsSpec, StdCallableSpec,
+};
 pub use structure::{ArgumentParser, ArgumentSpec, IntoArgumentParser, ParsedArgumentNodes};
 
 #[cfg(test)]
@@ -143,6 +145,64 @@ mod tests {
         let dyn_spec: &dyn CallableSpec<PlainLang> = &spec;
         assert_eq!(dyn_spec.arguments().len(), 3);
         assert_eq!(dyn_spec.arguments()[1].name.as_deref(), Some("placement"));
+    }
+
+    // --- arguments on their own ([§dd-dr:standalone-arguments]) ------------------------
+
+    #[test]
+    fn standalone_arguments_spec_returns_what_it_was_given() {
+        let owner: Arc<dyn CallableSpec<PlainLang>> = Arc::new(StdCallableSpec::default());
+        let first = Arc::new(ArgumentSpec::new(stub(), "first"));
+        let second = Arc::new(ArgumentSpec::new_unnamed(stub()));
+
+        let spec = StandaloneArgumentsSpec::new(
+            Some(Arc::clone(&owner)),
+            [Arc::clone(&first), Arc::clone(&second)],
+        );
+        assert!(Arc::ptr_eq(spec.owner().unwrap(), &owner));
+
+        // Through the trait object, as a node stores the spec, and back by downcast.
+        let shared: Arc<dyn CallableSpec<PlainLang>> = Arc::new(spec);
+        assert_eq!(shared.arguments().len(), 2);
+        assert!(Arc::ptr_eq(&shared.arguments()[0], &first));
+        assert!(Arc::ptr_eq(&shared.arguments()[1], &second));
+        assert!(shared.provenance().is_none());
+        let recovered = (&*shared as &dyn core::any::Any)
+            .downcast_ref::<StandaloneArgumentsSpec<PlainLang>>()
+            .unwrap();
+        assert!(Arc::ptr_eq(recovered.owner().unwrap(), &owner));
+
+        // Without an owner.
+        let ownerless = StandaloneArgumentsSpec::new(None, [first]);
+        assert!(ownerless.owner().is_none());
+        assert_eq!(ownerless.arguments().len(), 1);
+    }
+
+    #[test]
+    fn standalone_arguments_spec_debug_does_not_descend_into_the_owner() {
+        // An owner whose own `Debug` must not run: it stands for one that refers back
+        // to the standalone spec, whose dump would never end.
+        struct Owner(Vec<Arc<ArgumentSpec<PlainLang>>>);
+        impl core::fmt::Debug for Owner {
+            fn fmt(&self, _f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                panic!("the owner's own `Debug` ran")
+            }
+        }
+        impl crate::serialize::SerializableObject<PlainLang> for Owner {}
+        impl CallableSpec<PlainLang> for Owner {
+            fn arguments(&self) -> &[Arc<ArgumentSpec<PlainLang>>] {
+                &self.0
+            }
+        }
+
+        let owner: Arc<dyn CallableSpec<PlainLang>> =
+            Arc::new(Owner(alloc::vec![Arc::new(ArgumentSpec::new(stub(), "options"))]));
+        let value = Arc::new(ArgumentSpec::new(stub(), "value"));
+        let dump = alloc::format!("{:?}", StandaloneArgumentsSpec::new(Some(owner), [value]));
+        // The owner is described by its argument names, the spec's own argument in full.
+        assert!(dump.contains("options"), "{dump}");
+        assert!(dump.contains("value"), "{dump}");
+        assert!(dump.contains("StubParser"), "{dump}");
     }
 
     #[test]

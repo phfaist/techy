@@ -1,0 +1,1986 @@
+//! A delimited list of keys and values, read in one pass: [`KeyValsArgumentParser`].
+//!
+//! The argument is a group — `{…}`, or a delimiter pair of the parser's own such as
+//! `[…]` — whose content is a list: `[width=5cm, angle = 90, draft]`. Entries are
+//! separated by one character, `,` by default, and an entry is a key alone (a *bare* key)
+//! or a key and a value with a second character between them, `=` by default. Every key
+//! can have an [`ArgumentSpec`] of its own, and so its own parser and its own parsing
+//! state for its value. The content is read as ordinary nodes: a key or a value can hold
+//! groups, comments and callables, and a separator inside a group or inside the argument
+//! of a callable is content.
+//!
+//! To cut content that is already parsed into keys and values, see
+//! [`parse_keyval`](crate::extract::parse_keyval) instead.
+//!
+//! # Separators
+//!
+//! A separator is found as an ordinary character
+//! ([`TokenKind::Char`](crate::core::token::TokenKind::Char)) at the top level of the
+//! list. If the parsing state reads the character as something else — the beginning of
+//! specials, a command escape, a comment start, a group delimiter — there is no separator
+//! at this place. For specials, for instance if the language declares `,,`, the parser
+//! records the warning [`SeparatorReadAsSpecials`].
+//!
+//! # The tree of a list
+//!
+//! The node of the list is the group of the argument's delimiters. Its children are the
+//! entries, the entry separators, and the whitespace and comments around them:
+//!
+//! | node | recorded as |
+//! |---|---|
+//! | an entry | a group without a class and with empty delimiters; its first child is the key |
+//! | a key | a group without a class and with empty delimiters, over the nodes of the key |
+//! | a separator | a [`Chars`](NodeKind::Chars) node that holds the separator |
+//! | a value | a [`Callable`](NodeKind::Callable) node with an empty name, whose spec is a [`StandaloneArgumentsSpec`] and whose one argument is the value |
+//!
+//! After the key, an entry with a value holds the whitespace and comments before the
+//! key-value separator, the separator, and the value. A bare key is an entry that holds
+//! the key and nothing else, so it differs from a key with an empty value (`draft=`).
+//!
+//! The content of the argument is the group node of the list itself. With
+//! [`with_plain_form`](KeyValsArgumentParser::with_plain_form), an argument in which no
+//! separator stands at the top level is not a list: it is recorded as
+//! [`OptionalGroupArgumentParser`](super::OptionalGroupArgumentParser) records an
+//! argument, with the children of the group as the content.
+//!
+//! # Values
+//!
+//! The parser of a value begins right after the key-value separator and decides by itself
+//! where the value ends. After the value, only whitespace and comments may precede the
+//! next entry separator or the end of the list. Anything else is reported as
+//! [`UnexpectedContentAfterValue`].
+//!
+//! The value of a key without a spec of its own is read by the default value parser
+//! ([`KeyValsValueArgumentParser`]): a group, as in `title={a, b}`, or everything up to
+//! the next entry separator.
+
+use alloc::boxed::Box;
+use alloc::collections::btree_map::{BTreeMap, Entry};
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::any::Any;
+use core::cell::{Cell, RefCell};
+use core::fmt;
+
+use crate::engine::{Frame, FrameTitle, ParseDriver};
+use crate::error::{Diagnostic, DiagnosticInfo, HookFailed, ParseError, Severity};
+use crate::node::{
+    ArgumentExt, BuildId, CallableData, ChildRegion, ContentNodes, GroupData, NodeKind,
+    ParsedArgument, ParsedArguments, ParsedSlots, StagedNodeView,
+};
+use crate::source::{SourceSpan, TextContent};
+use crate::spec::{
+    ArgumentParser, ArgumentSpec, CallableSpec, ParsedArgumentNodes, StandaloneArgumentsSpec,
+};
+use crate::state::{
+    GroupOverrides, Lang, LangHasGroups, ParsingState, ParsingStateDelta, TokenRulesOverrides,
+};
+use crate::token::{GroupRule, StreamPosition, Token, TokenEdge, TokenKind, TokenReader};
+
+use super::argument_parsers::{
+    missing_mandatory, peek_adjacent_argument, probe_minted_group, scan_argument_noise, stage,
+    stage_pre_space, staged_child_count, ArgumentNoise, GroupArgumentForm, MintedGroupMatch,
+};
+use super::child_state::{ChildStateSpec, GroupChildState, InvocationChildState};
+use super::group_parser::{UnclosedGroup, UnclosedGroupFound};
+use super::nodes_parser::{
+    group_close_type, NodesOutcome, StopCause, StopSpec, TokenStopKind,
+};
+use super::{
+    node_text_content, push_token_text, ConstructParser, ConstructParserResult, FromInvocation,
+    ImplementationErrorKind, ParseContext,
+};
+
+// --- the conditions -------------------------------------------------------------------
+
+/// The error that is reported when something other than whitespace or a comment stands
+/// between a value and the next entry separator (id
+/// `core.arguments.unexpected-content-after-value`).
+///
+/// Reported by [`KeyValsArgumentParser`], for instance for `[title={a} b, draft]`: the
+/// value of `title` is the group `{a}`, and `b` does not belong to it. If the list does
+/// not trim whitespace around values
+/// ([`KeyValsSyntax::trim_value_whitespace`]), whitespace and comments after a value are
+/// reported as well. A paragraph break counts as whitespace if the language records it as
+/// characters. The span of the diagnostic is the first token that may not stand
+/// there. If whitespace alone is the problem, the span is this whitespace. The span is
+/// empty, at the position after the value, if in a tolerant parse the token there cannot
+/// be read.
+///
+/// In a tolerant parse, the parser reads on to the next entry separator or to the end of
+/// the list, and keeps the nodes in the entry, after its value. A strict parse stops at
+/// this error.
+#[derive(Debug, Clone, PartialEq, Eq, DiagnosticInfo)]
+#[non_exhaustive]
+#[diagnostic(
+    id = "core.arguments.unexpected-content-after-value",
+    message = "Unexpected content after the value of key ‘{key}’"
+)]
+pub struct UnexpectedContentAfterValue {
+    /// The text of the key that the value belongs to. For a key that contains a callable,
+    /// and so has no text, the key as written in the source.
+    pub key: String,
+}
+
+/// The error that is reported when a key contains anything other than characters, in a
+/// list that requires plain characters (id `core.arguments.key-not-plain-characters`).
+///
+/// Reported by a [`KeyValsArgumentParser`] that is configured with
+/// [`with_keys_as_plain_characters`](KeyValsArgumentParser::with_keys_as_plain_characters),
+/// for a key that contains a group, a callable or a comment, as in `[{a b}=1]`. The span
+/// of the diagnostic is the first such node of the key.
+///
+/// In a tolerant parse, the entry is recorded as if the key were allowed. A strict parse
+/// stops at this error.
+#[derive(Debug, Clone, PartialEq, Eq, DiagnosticInfo)]
+#[non_exhaustive]
+#[diagnostic(
+    id = "core.arguments.key-not-plain-characters",
+    message = "Invalid key: a key of this list must consist of plain characters"
+)]
+pub struct KeyNotPlainCharacters;
+
+/// The warning that is recorded when the language reads a separator of a key-value list as
+/// the beginning of specials (id `core.arguments.separator-read-as-specials`).
+///
+/// If a language declares, say, `,,` as specials, then `[a,,b]` holds these specials and
+/// no separator, and `a,,b` is one key. [`KeyValsArgumentParser`] records this warning
+/// because the author of the document or of the language probably did not intend it. The
+/// span of the diagnostic is the specials.
+///
+/// The warning is recorded for specials at the top level of a key, or of a value that the
+/// default value parser reads without delimiters. It is not recorded for an argument that
+/// turns out to be a plain value
+/// ([`with_plain_form`](KeyValsArgumentParser::with_plain_form)), nor for specials that
+/// only the parsing state of one value declares.
+///
+/// The warning does not change the result of the parse, and does not stop a strict parse.
+#[derive(Debug, Clone, PartialEq, Eq, DiagnosticInfo)]
+#[non_exhaustive]
+#[diagnostic(
+    id = "core.arguments.separator-read-as-specials",
+    message = "The separator ‘{separator}’ is not recognized here, because ‘{specials}’ \
+               is read as specials"
+)]
+pub struct SeparatorReadAsSpecials {
+    /// The separator character of the list.
+    pub separator: char,
+    /// The specials as written, which begin with the separator.
+    pub specials: String,
+}
+
+// --- the configuration ----------------------------------------------------------------
+
+/// The syntax of a key-value list: its separators, how it treats whitespace, and which
+/// delimiters can protect a value.
+///
+/// A [`KeyValsArgumentParser`] is created from this value and the syntax cannot be changed
+/// afterwards, because the parser builds its default value parser from it. Start from
+/// [`new`](KeyValsSyntax::new) and set the fields that should differ:
+///
+/// ```
+/// use techy::core::constructs::{KeyValsSyntax, KeyValsValueGroup};
+/// use techy::latexlike::{GroupType, Latexlike};
+///
+/// let syntax: KeyValsSyntax<Latexlike> = KeyValsSyntax {
+///     entry_separator: ';',
+///     key_value_separator: None,
+///     ..KeyValsSyntax::new(KeyValsValueGroup::Class(GroupType::Content))
+/// };
+/// assert!(syntax.trim_key_whitespace);
+/// ```
+pub struct KeyValsSyntax<L: Lang> {
+    /// The character between two entries.
+    ///
+    /// It may not be whitespace, and it must differ from the key-value separator. The list
+    /// parser reports a violation as an implementation error when it runs.
+    pub entry_separator: char,
+    /// The character between a key and its value. With `None`, entries have no values, and
+    /// every entry is a bare key.
+    ///
+    /// The same restrictions as for the entry separator apply.
+    pub key_value_separator: Option<char>,
+    /// Whether whitespace and comments at both ends of a key are left out of the key.
+    ///
+    /// Whitespace means [`char::is_whitespace`]. A paragraph break counts as whitespace if
+    /// the language records it as characters, and as content of the key if the language
+    /// records it as a callable.
+    ///
+    /// If `false`, a key is everything between two separators.
+    pub trim_key_whitespace: bool,
+    /// Whether whitespace and comments may surround a value without being part of it.
+    ///
+    /// If `false`, they belong to a value that the default value parser reads without
+    /// delimiters. Delimiters that protect a value must then follow the key-value
+    /// separator immediately, and the next entry separator must follow the value
+    /// immediately.
+    ///
+    /// What counts as whitespace is the same as for
+    /// [`trim_key_whitespace`](KeyValsSyntax::trim_key_whitespace).
+    pub trim_value_whitespace: bool,
+    /// The groups that can protect a value, as the braces do in `title={a, b}`. See
+    /// [`KeyValsValueArgumentParser`].
+    pub value_group: KeyValsValueGroup<L>,
+}
+
+impl<L: Lang> KeyValsSyntax<L> {
+    /// The usual syntax: entries separated by `,`, a key and its value by `=`, and
+    /// whitespace trimmed around keys and values.
+    ///
+    /// `value_group` has no default, because the core library knows no delimiters.
+    pub fn new(value_group: KeyValsValueGroup<L>) -> KeyValsSyntax<L> {
+        KeyValsSyntax {
+            entry_separator: ',',
+            key_value_separator: Some('='),
+            trim_key_whitespace: true,
+            trim_value_whitespace: true,
+            value_group,
+        }
+    }
+}
+
+/// The groups that can protect a value of a key-value list
+/// ([`KeyValsSyntax::value_group`]).
+pub enum KeyValsValueGroup<L: Lang> {
+    /// Any group of this class that the parsing state of the value declares among its group
+    /// rules ([`TokenRules::group_rules`](crate::core::token::TokenRules::group_rules)).
+    ///
+    /// Temporary group rules do not count. The delimiters that a list brings itself
+    /// ([`any_of`](KeyValsArgumentParser::any_of)) are such rules, so in a `[…]` list the
+    /// value of `key=[x]y` is `[x]y`, whatever the class of the `[…]` pair is.
+    ///
+    /// Under a parsing state that reads the delimiters as characters, a value has no such
+    /// protection.
+    Class(L::GroupTypeId),
+    /// Delimiter pairs of the list's own.
+    ///
+    /// The default value parser adds the pairs that the parsing state of the value does
+    /// not already recognize, as temporary group rules. A protected value then works under
+    /// a parsing state that reads the delimiters as characters, too.
+    ///
+    /// The rules may not be empty if the list has a key-value separator. The list parser
+    /// reports a violation as an implementation error when it runs.
+    Rules(Vec<Arc<GroupRule<L>>>),
+}
+
+/// What a language records on a callable node that stands for arguments without an
+/// invocation, such as the value of a [`KeyValsArgumentParser`] entry.
+///
+/// Such a node has an empty name and a [`StandaloneArgumentsSpec`]. Its callable type and
+/// its invocation syntax belong to the vocabulary of the language, so the language supplies
+/// them here. For a language of the latexlike family, use
+/// [`standalone_arguments_form`](crate::latexlike::standalone_arguments_form).
+pub struct StandaloneArgumentsForm<L: Lang> {
+    /// The callable type of the node ([`CallableData::callable_type`]).
+    pub callable_type: L::CallableTypeId,
+    /// The invocation syntax of the node ([`CallableData::invocation_syntax`]).
+    pub invocation_syntax: L::InvocationSyntax,
+}
+
+/// An argument that is a list of keys and values, as in
+/// `\includegraphics[width=5cm, angle=90, draft]{fig.png}`.
+///
+/// The list is delimited by a group: any group of a class
+/// ([`new`](KeyValsArgumentParser::new)), or a delimiter pair of the parser's own
+/// ([`any_of`](KeyValsArgumentParser::any_of)), as for
+/// [`GroupArgumentParser`](super::GroupArgumentParser). The argument is mandatory unless
+/// [`optional`](KeyValsArgumentParser::optional) is set, and there is no single-expression
+/// fallback. A missing mandatory argument is reported as
+/// [`MissingMandatoryArgument`](super::MissingMandatoryArgument), and a list without its
+/// closing delimiter as [`UnclosedGroup`].
+///
+/// # Example
+///
+/// An optional argument `[…]` in which the key `title` has a value parser of its own:
+///
+/// ```
+/// use std::sync::Arc;
+/// use techy::core::constructs::{
+///     GroupArgumentParser, KeyValsArgumentParser, KeyValsSyntax, KeyValsValueGroup,
+/// };
+/// use techy::core::specs::{ArgumentSpec, Package};
+/// use techy::core::token::GroupRule;
+/// use techy::core::{Language, ParsingState};
+/// use techy::error::Recovery;
+/// use techy::latexlike::{
+///     standalone_arguments_form, CallableType, GroupType, Latexlike, LatexlikeDriver,
+///     MacroSpec,
+/// };
+///
+/// let pair = |open: &str, close: &str| {
+///     Arc::new(GroupRule { group_type: GroupType::Content, open: open.into(), close: close.into() })
+/// };
+/// let title = GroupArgumentParser::new(GroupType::Content).with_expression_fallback(false);
+/// let title = ArgumentSpec::new(title, "title");
+/// let options = KeyValsArgumentParser::any_of(
+///     [pair("[", "]")],
+///     KeyValsSyntax::new(KeyValsValueGroup::Rules(vec![pair("{", "}")])),
+/// )
+/// .optional()
+/// .with_standalone_arguments_form(standalone_arguments_form())
+/// .with_key("title", Arc::new(title));
+///
+/// let mut package: Package<Latexlike> = Package::new("mydefs");
+/// package.insert(
+///     CallableType::Macro,
+///     "plot",
+///     Arc::new(MacroSpec::new(vec![Arc::new(ArgumentSpec::new(options, "options"))])),
+/// );
+/// let language: Language<Latexlike> = Language::new(
+///     LatexlikeDriver::new(Recovery::Strict),
+///     ParsingState::lang_initial_with_packages([package]).expect("seed state"),
+/// );
+///
+/// let result = language.parse(r"\plot[title={A, B}, draft]").unwrap();
+/// let plot = result.tree.root().child(0).unwrap();
+/// let list = plot.argument_content_nodes(0).unwrap().get(0).unwrap();
+/// // The entry of `title`: the key, the separator and the value.
+/// let entry = list.child(0).unwrap();
+/// assert_eq!(entry.children().len(), 3);
+/// assert_eq!(entry.child(0).unwrap().child(0).unwrap().chars(), Some("title"));
+/// let value = entry.child(2).unwrap();
+/// let content = value.argument_content_nodes(0).unwrap();
+/// assert_eq!(content.get(0).unwrap().chars(), Some("A, B"));
+/// ```
+///
+/// # Keys
+///
+/// A key is everything up to the next separator. It can hold any nodes, unless
+/// [`with_keys_as_plain_characters`](KeyValsArgumentParser::with_keys_as_plain_characters)
+/// is set. Whitespace and comments at its ends are left out of it
+/// ([`KeyValsSyntax::trim_key_whitespace`]).
+/// Between two entry separators, whitespace and comments alone are not an entry, so
+/// `[a, , b,]` has two entries. Before a key-value separator they are an entry with an
+/// empty key.
+///
+/// The spec for a value is looked up by the text of the key: the characters of the key,
+/// with comments and the delimiters of groups left out, so `{title}=x` has the key
+/// `title`. A key that contains a callable has no text.
+///
+/// # Values
+///
+/// [`with_key`](KeyValsArgumentParser::with_key) sets the [`ArgumentSpec`] for the value of
+/// a key, and
+/// [`with_unknown_key_value`](KeyValsArgumentParser::with_unknown_key_value) the one for
+/// every other key, which by default is the default value parser. A value is read under the
+/// parsing state of the list's content with the spec's
+/// [`parsing_state_delta`](ArgumentSpec::parsing_state_delta) applied. Any
+/// [`ArgumentParser`] can read a value, another `KeyValsArgumentParser` included. To give
+/// the default value parser a parsing state of its own, use
+/// [`value_parser`](KeyValsArgumentParser::value_parser).
+///
+/// The parser of a value does not know the separators of the list. One that also accepts a
+/// single expression, as [`GroupArgumentParser::new`](super::GroupArgumentParser::new) does
+/// by default, reads the entry separator of `[title=, draft]` as the value of `title`. Turn
+/// this fallback off for a value
+/// ([`with_expression_fallback`](super::GroupArgumentParser::with_expression_fallback)), as
+/// the example does.
+///
+/// Each key and each value begins under the parsing state of the list's content. A
+/// definition made inside one entry has no effect on the following entries.
+///
+/// The parser does not report an unknown key, a repeated key or a key without a value.
+///
+/// # Content
+///
+/// The argument's content is the group node of the list, with its delimiters. Only with
+/// [`with_plain_form`](KeyValsArgumentParser::with_plain_form), and only for an argument
+/// without a separator at the top level, is it the nodes inside the group.
+///
+/// # The tree of a list
+///
+/// The children of the list are its entries, the entry separators, and the whitespace and
+/// comments around the entries. An entry is a group without a class and with empty
+/// delimiters, and its first child is the key, another such group over the nodes of the
+/// key. If a value follows, the entry also holds the whitespace and comments before the
+/// separator, the separator as a [`Chars`](NodeKind::Chars) node, and the value: a
+/// [`Callable`](NodeKind::Callable) node with an empty name and a
+/// [`StandaloneArgumentsSpec`], whose one argument is the value. A bare key is an entry
+/// with one child, so it differs from a key with an empty value.
+///
+/// This parser reads the group of the list itself. A group parser that a driver supplies
+/// ([`ParseDriver::make_group_parser`](crate::core::ParseDriver::make_group_parser)) is
+/// used for the groups inside the list and not for this one.
+///
+/// # Configuration errors
+///
+/// The builder methods accept every value. When the parser runs, it reports an
+/// implementation error, which stops a tolerant parse as well, if a key was given twice, if
+/// the two separators are equal or one of them is whitespace, if a list of delimiter rules
+/// is empty, or if there is a key-value separator and no
+/// [`with_standalone_arguments_form`](KeyValsArgumentParser::with_standalone_arguments_form).
+///
+/// Requires a language with the groups feature ([`LangHasGroups`]).
+pub struct KeyValsArgumentParser<L: Lang> {
+    form: GroupArgumentForm<L>,
+    syntax: KeyValsSyntax<L>,
+    optional: bool,
+    require_adjacent: bool,
+    plain_form: Option<PlainForm<L>>,
+    keys_as_plain_characters: bool,
+    standalone_arguments_form: Option<StandaloneArgumentsForm<L>>,
+    keys: BTreeMap<Box<str>, Arc<ArgumentSpec<L>>>,
+    /// The first key given twice: a configuration error, reported where the parser runs.
+    duplicate_key: Option<Box<str>>,
+    // Created once, in the constructor: the records of a parsed tree name the spec that
+    // read a value by `Arc` identity.
+    unknown_key_value: Arc<ArgumentSpec<L>>,
+    value_parser: Arc<KeyValsValueArgumentParser<L>>,
+}
+
+/// The settings of the plain form ([`KeyValsArgumentParser::with_plain_form`]).
+struct PlainForm<L: Lang> {
+    unwrap_lone_group: Option<L::GroupTypeId>,
+}
+
+impl<L: LangHasGroups> KeyValsArgumentParser<L>
+where
+    ArgumentExt<L>: Default,
+    L::InvocationSyntax: FromInvocation<L>,
+{
+    /// A mandatory list delimited by any group of class `group_type` that the parsing state
+    /// declares — `{…}` for the latexlike content class.
+    pub fn new(
+        group_type: L::GroupTypeId,
+        syntax: KeyValsSyntax<L>,
+    ) -> KeyValsArgumentParser<L> {
+        KeyValsArgumentParser::with_form(GroupArgumentForm::Class(group_type), syntax)
+    }
+
+    /// A mandatory list delimited by any of the given rules: whichever pair opens at the
+    /// position becomes the delimiters of the list.
+    ///
+    /// The rules are installed as temporary group rules for this argument, exactly as
+    /// [`OptionalGroupArgumentParser`](super::OptionalGroupArgumentParser) does, so the
+    /// language need not declare them. `rules` must not be empty. An empty rule set is
+    /// reported as an implementation error when the parser runs.
+    pub fn any_of(
+        rules: impl IntoIterator<Item = Arc<GroupRule<L>>>,
+        syntax: KeyValsSyntax<L>,
+    ) -> KeyValsArgumentParser<L> {
+        let rules: Vec<Arc<GroupRule<L>>> = rules.into_iter().collect();
+        KeyValsArgumentParser::with_form(GroupArgumentForm::Rules(rules), syntax)
+    }
+
+    fn with_form(
+        form: GroupArgumentForm<L>,
+        syntax: KeyValsSyntax<L>,
+    ) -> KeyValsArgumentParser<L> {
+        let value_parser = Arc::new(KeyValsValueArgumentParser {
+            entry_separator: syntax.entry_separator,
+            trim_whitespace: syntax.trim_value_whitespace,
+            value_group: syntax.value_group.clone(),
+        });
+        KeyValsArgumentParser {
+            form,
+            syntax,
+            optional: false,
+            require_adjacent: false,
+            plain_form: None,
+            keys_as_plain_characters: false,
+            standalone_arguments_form: None,
+            keys: BTreeMap::new(),
+            duplicate_key: None,
+            unknown_key_value: Arc::new(ArgumentSpec::new_unnamed(Arc::clone(&value_parser))),
+            value_parser,
+        }
+    }
+}
+
+impl<L: LangHasGroups> KeyValsArgumentParser<L> {
+    /// Makes the argument optional: where no opening delimiter follows, it is absent,
+    /// silently, and nothing is consumed.
+    pub fn optional(mut self) -> Self {
+        self.optional = true;
+        self
+    }
+
+    /// Requires the opening delimiter to come immediately: no whitespace and no comment
+    /// between the preceding token and the opener.
+    ///
+    /// Off by default. An opener that follows whitespace or a comment then counts as the
+    /// argument missing. See [`peek_adjacent_argument`] for exactly what counts as adjacent.
+    pub fn require_adjacent(mut self) -> Self {
+        self.require_adjacent = true;
+        self
+    }
+
+    /// Also accepts a plain value in place of a list, as in `\item[My tag]`.
+    ///
+    /// The argument is a plain value if no separator stands at the top level. It is then
+    /// read and recorded exactly as
+    /// [`OptionalGroupArgumentParser`](super::OptionalGroupArgumentParser) reads and records
+    /// an argument: nothing is trimmed, and the content is the children of the group. With
+    /// `unwrap_lone_group`, the content is the children of a lone child group of that class
+    /// instead
+    /// ([`with_unwrap_lone_group`](super::OptionalGroupArgumentParser::with_unwrap_lone_group)),
+    /// so `[{a, b}]` is the plain value `a, b`.
+    ///
+    /// The one difference concerns a driver that supplies a group parser of its own
+    /// ([`ParseDriver::make_group_parser`](crate::core::ParseDriver::make_group_parser)):
+    /// `OptionalGroupArgumentParser` uses it for the group of the argument, and this parser
+    /// does not.
+    ///
+    /// Without this setting, every argument is a list, and `[My tag]` is a list of one bare
+    /// key.
+    ///
+    /// The argument's content tells the two forms apart: it is the group node of the list
+    /// for a list, and the nodes inside a group for a plain value.
+    pub fn with_plain_form(mut self, unwrap_lone_group: Option<L::GroupTypeId>) -> Self {
+        self.plain_form = Some(PlainForm { unwrap_lone_group });
+        self
+    }
+
+    /// Requires every key to consist of characters only. A key that contains a group, a
+    /// callable or a comment is reported as [`KeyNotPlainCharacters`].
+    ///
+    /// Whitespace and comments that are trimmed off a key are not part of it.
+    pub fn with_keys_as_plain_characters(mut self) -> Self {
+        self.keys_as_plain_characters = true;
+        self
+    }
+
+    /// Sets what the language records on the node of a value. Required unless the list has
+    /// no key-value separator.
+    pub fn with_standalone_arguments_form(mut self, form: StandaloneArgumentsForm<L>) -> Self {
+        self.standalone_arguments_form = Some(form);
+        self
+    }
+
+    /// Reads the value of the key `key` with the argument spec `value`.
+    ///
+    /// `key` is compared with the text of a key as it is; whitespace is significant. Each
+    /// key may be given once. A repeated key is reported as an implementation error when
+    /// the parser runs.
+    pub fn with_key(mut self, key: impl Into<Box<str>>, value: Arc<ArgumentSpec<L>>) -> Self {
+        match self.keys.entry(key.into()) {
+            Entry::Vacant(slot) => {
+                slot.insert(value);
+            }
+            Entry::Occupied(slot) => {
+                self.duplicate_key.get_or_insert_with(|| slot.key().clone());
+            }
+        }
+        self
+    }
+
+    /// Reads the value of every key without a spec of its own with the argument spec
+    /// `value`, in place of the default value parser.
+    pub fn with_unknown_key_value(mut self, value: Arc<ArgumentSpec<L>>) -> Self {
+        self.unknown_key_value = value;
+        self
+    }
+
+    /// The default value parser of this list, to build the spec of a key whose value only
+    /// needs a parsing state of its own.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use techy::core::constructs::{
+    ///     KeyValsArgumentParser, KeyValsSyntax, KeyValsValueGroup,
+    /// };
+    /// use techy::core::specs::ArgumentSpec;
+    /// use techy::core::ParsingStateDelta;
+    /// use techy::latexlike::{standalone_arguments_form, GroupType, Latexlike, Mode};
+    ///
+    /// let list: KeyValsArgumentParser<Latexlike> = KeyValsArgumentParser::new(
+    ///     GroupType::Content,
+    ///     KeyValsSyntax::new(KeyValsValueGroup::Class(GroupType::Content)),
+    /// )
+    /// .with_standalone_arguments_form(standalone_arguments_form());
+    /// let formula = ArgumentSpec::new(list.value_parser(), "formula")
+    ///     .with_state_delta(ParsingStateDelta::new().mode(Mode::Math));
+    /// let list = list.with_key("formula", Arc::new(formula));
+    /// # let _ = list;
+    /// ```
+    pub fn value_parser(&self) -> Arc<KeyValsValueArgumentParser<L>> {
+        Arc::clone(&self.value_parser)
+    }
+
+    /// What is wrong with the configuration, if anything.
+    fn configuration_error(&self) -> Option<String> {
+        let problem = if matches!(&self.form, GroupArgumentForm::Rules(rules) if rules.is_empty())
+        {
+            String::from("‘KeyValsArgumentParser::any_of’ must be given at least one group rule")
+        } else if let Some(key) = &self.duplicate_key {
+            format!("the key ‘{key}’ is given twice")
+        } else if self.syntax.key_value_separator == Some(self.syntax.entry_separator) {
+            format!(
+                "the entry separator and the key-value separator may not both be ‘{}’",
+                self.syntax.entry_separator
+            )
+        } else if self.syntax.entry_separator.is_whitespace()
+            || self.syntax.key_value_separator.is_some_and(char::is_whitespace)
+        {
+            String::from("a separator may not be a whitespace character")
+        } else if self.syntax.key_value_separator.is_none() {
+            return None; // the remaining settings matter only where values can occur
+        } else if self.standalone_arguments_form.is_none() {
+            String::from(
+                "a list with a key-value separator needs \
+                 ‘KeyValsArgumentParser::with_standalone_arguments_form’",
+            )
+        } else if self.syntax.value_group.is_empty() {
+            String::from("‘KeyValsValueGroup::Rules’ must hold at least one group rule")
+        } else {
+            return None;
+        };
+        Some(format!("Misconfigured argument parser ‘KeyValsArgumentParser’: {problem}"))
+    }
+
+    /// The opening delimiter of the list, if one opens at the unconsumed token `next`:
+    /// probed with the minted rules in force in the rule form, `next` itself in the class
+    /// form.
+    fn match_open<'s>(
+        &self,
+        cx: &mut ParseContext<'_, 's, L>,
+        next: &Token<L>,
+    ) -> ConstructParserResult<L, Option<MintedGroupMatch<L>>> {
+        match &self.form {
+            GroupArgumentForm::Rules(rules) => probe_minted_group(cx, rules),
+            GroupArgumentForm::Class(group_type) => Ok(match cx.tokens.token_kind(next) {
+                TokenKind::GroupOpen { rule, .. } if rule.group_type == *group_type => {
+                    Some(MintedGroupMatch {
+                        open: next.clone(),
+                        rule: Arc::clone(rule),
+                        contents_state: Arc::clone(&cx.state),
+                    })
+                }
+                _ => None,
+            }),
+        }
+    }
+}
+
+impl<L: LangHasGroups> ArgumentParser<L> for KeyValsArgumentParser<L>
+where
+    ArgumentExt<L>: Default,
+    L::InvocationSyntax: FromInvocation<L>,
+{
+    fn parse_argument(
+        &self,
+        cx: &mut ParseContext<'_, '_, L>,
+        spec: &ArgumentSpec<L>,
+    ) -> ConstructParserResult<L, Option<ParsedArgumentNodes<L>>> {
+        // Spec-author contract, validated where the parser runs
+        // ([§dd-dr:panic-policy]: an outer-layer contract violation is an `Err`).
+        if let Some(problem) = self.configuration_error() {
+            return Err(cx.implementation_error_with_kind(
+                ImplementationErrorKind::MisconfiguredParser,
+                problem,
+                cx.here(),
+            ));
+        }
+        let mut noise = if self.require_adjacent {
+            peek_adjacent_argument(cx)?
+        } else {
+            scan_argument_noise(cx)?
+        };
+        let matched = match noise.next.clone() {
+            Some(next) => self.match_open(cx, &next)?,
+            None => None,
+        };
+        let Some(MintedGroupMatch { open, rule, contents_state }) = matched else {
+            if self.optional {
+                noise.rewind(cx);
+                return Ok(None);
+            }
+            return missing_mandatory(cx, noise, spec);
+        };
+
+        stage_pre_space(cx, &mut noise.nodes, &open)?;
+        cx.tokens.move_to(&open, TokenEdge::EndPastPostSpace);
+        // The list runs as a construct of its own, as a group does (`parse_group`): the
+        // values are parsed between two content runs, so the descent guard counts a chain
+        // of nested lists only through this level.
+        let mut list_parser = KeyValsListParser {
+            list: self,
+            open,
+            rule,
+            standalone_specs: Vec::new(),
+        };
+        let (KeyValsGroup { group, is_plain }, _delta) =
+            cx.parse_construct(&mut list_parser, Some(contents_state), None)?;
+
+        let content = match &self.plain_form {
+            Some(plain_form) if is_plain => {
+                let parent = plain_form.content_parent(cx, group);
+                ContentNodes::InChildrenOf(parent, 0..staged_child_count(cx, parent))
+            }
+            _ => {
+                let index = noise.nodes.len() as u32;
+                ContentNodes::InRegion(index..index + 1)
+            }
+        };
+        noise.nodes.push(group);
+        Ok(Some(ParsedArgumentNodes::new(noise.nodes, content, Default::default())))
+    }
+
+    /// Whether the argument is optional
+    /// ([`optional`](KeyValsArgumentParser::optional)): a mandatory list needs at least its
+    /// delimiters.
+    fn can_match_empty(&self) -> bool {
+        self.optional
+    }
+}
+
+impl<L: Lang> PlainForm<L> {
+    /// The group whose children are the content of a plain value: `group`, or its lone
+    /// child group of the class to look through (the rule of `OptionalGroupArgumentParser`).
+    fn content_parent(&self, cx: &ParseContext<'_, '_, L>, group: BuildId) -> BuildId {
+        let staged = cx.staged_nodes();
+        let children = staged.get(group).map(|view| view.children()).unwrap_or(&[]);
+        let (Some(protective), [only]) = (self.unwrap_lone_group, children) else {
+            return group;
+        };
+        match staged.get(*only).map(|inner| inner.kind()) {
+            Some(NodeKind::Group(data)) if data.group_type == Some(protective) => *only,
+            _ => group,
+        }
+    }
+}
+
+// --- the list ---------------------------------------------------------------------------
+
+/// Parses the interior of a key-value list whose opening delimiter is consumed, and stages
+/// the list group: the counterpart of [`GroupParser`](super::GroupParser). `cx.state` is
+/// the state the group is recorded under and the base of the interior state.
+struct KeyValsListParser<'p, L: Lang> {
+    list: &'p KeyValsArgumentParser<L>,
+    open: Token<L>,
+    rule: Arc<GroupRule<L>>,
+    /// The spec of the value nodes, one per value spec used in this run. The key is
+    /// compared by `Arc` identity.
+    #[allow(clippy::type_complexity)]
+    standalone_specs: Vec<(Arc<ArgumentSpec<L>>, Arc<dyn CallableSpec<L>>)>,
+}
+
+/// The staged group of a key-value argument, and which of the two forms it is.
+struct KeyValsGroup {
+    group: BuildId,
+    is_plain: bool,
+}
+
+/// What stands inside the delimiters of a key-value argument.
+struct ListContents<L: Lang> {
+    nodes: Vec<BuildId>,
+    is_plain: bool,
+    end: ListEnd<L>,
+}
+
+/// How a list ends.
+enum ListEnd<L: Lang> {
+    /// The list's own closing delimiter, not consumed yet.
+    Closed { span: SourceSpan<L::SourceOrigin>, after: StreamPosition<L> },
+    /// A closing delimiter of another group. The list is unclosed.
+    StrayClose { span: SourceSpan<L::SourceOrigin> },
+    /// The end of the input. The list is unclosed.
+    EndOfInput,
+}
+
+/// One run of the content loop at the top level of the list, up to the next separator.
+struct Stretch<L: Lang> {
+    nodes: Vec<BuildId>,
+    /// The specials that begin with a separator ([`SeparatorReadAsSpecials`]).
+    hidden_separators: Vec<HiddenSeparator<L>>,
+    end: StretchEnd<L>,
+}
+
+/// How a stretch ends. The token it ends at is not consumed.
+enum StretchEnd<L: Lang> {
+    Separator {
+        separator: Separator,
+        span: SourceSpan<L::SourceOrigin>,
+        after: StreamPosition<L>,
+    },
+    List(ListEnd<L>),
+}
+
+#[derive(Clone, Copy)]
+enum Separator {
+    Entry,
+    KeyValue,
+}
+
+impl<L: LangHasGroups> ConstructParser<L> for KeyValsListParser<'_, L>
+where
+    ArgumentExt<L>: Default,
+    L::InvocationSyntax: FromInvocation<L>,
+{
+    type Output = KeyValsGroup;
+
+    // The shell is `GroupParser::parse`'s, which see: the same interior state, frame and
+    // unclosed-group recovery, so that a plain value is what an ordinary group is.
+    fn parse(
+        &mut self,
+        cx: &mut ParseContext<'_, '_, L>,
+    ) -> ConstructParserResult<L, (KeyValsGroup, Option<Box<ParsingStateDelta<L>>>)> {
+        let interior_state = cx.group_interior_state(&self.rule)?;
+        let open_span = cx.tokens.source_span_of(&self.open);
+        let frame = Frame {
+            title: FrameTitle::Quoted { label: "group", name: open_span.clone() },
+            span: open_span.clone(),
+        };
+        let contents = cx.with_frame(frame, |cx| {
+            cx.with_parsing_state(interior_state, |cx| self.parse_contents(cx))
+        })?;
+
+        let (close_span, end) = match contents.end {
+            ListEnd::Closed { span, after } => {
+                cx.tokens.move_to_position(&after);
+                (Some(span), after)
+            }
+            ListEnd::StrayClose { span } => {
+                cx.recover(
+                    UnclosedGroup::new(&*self.rule.close, UnclosedGroupFound::StrayClose),
+                    span,
+                )?;
+                (None, cx.tokens.position_here())
+            }
+            ListEnd::EndOfInput => {
+                cx.recover(
+                    UnclosedGroup::new(&*self.rule.close, UnclosedGroupFound::EndOfInput),
+                    open_span.clone(),
+                )?;
+                (None, cx.tokens.position_here())
+            }
+        };
+
+        let span = cx
+            .source_span_within(&cx.tokens.position_at(&self.open, TokenEdge::Start), &end)?;
+        let open = node_text_content(&open_span, &span);
+        let close = match &close_span {
+            Some(close_span) => node_text_content(close_span, &span),
+            None => TextContent::empty(),
+        };
+        let data = GroupData { group_type: Some(self.rule.group_type), open, close };
+        let group = cx
+            .stage_node(
+                NodeKind::group(data),
+                span.clone(),
+                Arc::clone(&cx.state),
+                contents.nodes,
+            )
+            .map_err(|error| cx.staging_error(error, span))?;
+        Ok((KeyValsGroup { group, is_plain: contents.is_plain }, None))
+    }
+}
+
+impl<L: LangHasGroups> KeyValsListParser<'_, L>
+where
+    ArgumentExt<L>: Default,
+    L::InvocationSyntax: FromInvocation<L>,
+{
+    /// The interior loop, one stretch per turn. `cx.state` is the interior state, and every
+    /// stretch and every value starts from it.
+    ///
+    /// Each turn consumes a separator or ends the list. After a value, the reader stands at
+    /// the start of the token that follows it, so the next turn reads an empty stretch,
+    /// makes no entry of it, and treats the separator or the end like any other. Where the
+    /// recovery after a value has already found that token, the next turn starts from its
+    /// answer: a state effect in the recovered content may have changed how the token reads.
+    fn parse_contents(
+        &mut self,
+        cx: &mut ParseContext<'_, '_, L>,
+    ) -> ConstructParserResult<L, ListContents<L>> {
+        let mut nodes = Vec::new();
+        let mut is_first = true;
+        let mut found_end = None;
+        loop {
+            let begin = cx.tokens.position_here();
+            let stretch = match found_end.take() {
+                Some(end) => Stretch { nodes: Vec::new(), hidden_separators: Vec::new(), end },
+                None => self.read_stretch(cx)?,
+            };
+            let end = match stretch.end {
+                // No separator in the whole argument: a plain value, left as read.
+                StretchEnd::List(end) if is_first && self.list.plain_form.is_some() => {
+                    return Ok(ListContents { nodes: stretch.nodes, is_plain: true, end });
+                }
+                end => end,
+            };
+            is_first = false;
+            let state = Arc::clone(&cx.state);
+            warn_hidden_separators(cx, &state, stretch.hidden_separators);
+            match end {
+                StretchEnd::Separator { separator: Separator::Entry, span, after } => {
+                    self.stage_bare_key(cx, &mut nodes, stretch.nodes, &begin)?;
+                    nodes.push(stage_separator(cx, self.list.syntax.entry_separator, span)?);
+                    cx.tokens.move_to_position(&after);
+                }
+                StretchEnd::Separator { separator: Separator::KeyValue, span, after } => {
+                    found_end = self.parse_entry_with_value(
+                        cx, &mut nodes, stretch.nodes, &begin, span, &after,
+                    )?;
+                }
+                StretchEnd::List(end) => {
+                    self.stage_bare_key(cx, &mut nodes, stretch.nodes, &begin)?;
+                    return Ok(ListContents { nodes, is_plain: false, end });
+                }
+            }
+        }
+    }
+
+    /// Runs the content loop up to the next separator at the top level or to the end of the
+    /// list.
+    fn read_stretch(
+        &self,
+        cx: &mut ParseContext<'_, '_, L>,
+    ) -> ConstructParserResult<L, Stretch<L>> {
+        let entry_separator = self.list.syntax.entry_separator;
+        let key_value_separator = self.list.syntax.key_value_separator;
+        let found = Cell::new(None);
+        let hidden_separators = RefCell::new(Vec::new());
+        let stop = |token: &Token<L>, reader: &dyn TokenReader<'_, L>| {
+            match reader.token_kind(token) {
+                TokenKind::Char(c) if c == entry_separator => {
+                    found.set(Some(Separator::Entry));
+                }
+                TokenKind::Char(c) if Some(c) == key_value_separator => {
+                    found.set(Some(Separator::KeyValue));
+                }
+                _ => {
+                    let separators = [Some(entry_separator), key_value_separator];
+                    hidden_separators.borrow_mut().extend(
+                        separators.into_iter().flatten().filter_map(|separator| {
+                            HiddenSeparator::at(token, reader, separator)
+                        }),
+                    );
+                }
+            }
+            Ok(found.get().is_some())
+        };
+        let state = Arc::clone(&cx.state);
+        let stop = StopSpec::at_token(TokenStopKind::Predicate(&stop), false);
+        let outcome = run_nodes(cx, state, stop, ChildStateSpec::inherit())?;
+        let end = self.stretch_end(cx, outcome.stop, &outcome.state, found.get())?;
+        Ok(Stretch {
+            nodes: outcome.nodes,
+            hidden_separators: hidden_separators.into_inner(),
+            end,
+        })
+    }
+
+    /// How a content run at the top level of the list ended. `found` is the separator that
+    /// the run's stop condition matched, and `state` the state the run ended under.
+    fn stretch_end(
+        &self,
+        cx: &ParseContext<'_, '_, L>,
+        stop: StopCause<L>,
+        state: &ParsingState<L>,
+        found: Option<Separator>,
+    ) -> ConstructParserResult<L, StretchEnd<L>> {
+        Ok(match stop {
+            StopCause::TokenCondition { span, after } => match found {
+                Some(separator) => StretchEnd::Separator { separator, span, after },
+                None => return Err(invalid_stop_cause(cx, "TokenCondition")),
+            },
+            StopCause::UnexpectedGroupClose { span, after } => {
+                // The test of the group parser's stop condition: the delimiter and its
+                // class, under the state that read it.
+                let delimiter = span.content();
+                let is_own = delimiter == self.rule.close
+                    && group_close_type(state, delimiter) == Some(self.rule.group_type);
+                StretchEnd::List(match is_own {
+                    true => ListEnd::Closed { span, after },
+                    false => ListEnd::StrayClose { span },
+                })
+            }
+            StopCause::EndOfInput => StretchEnd::List(ListEnd::EndOfInput),
+            StopCause::NodeCondition => return Err(invalid_stop_cause(cx, "NodeCondition")),
+        })
+    }
+
+    /// Stages the entry of a key without a value from a whole stretch, and appends it to
+    /// the list's `nodes` with the noise around it. A stretch of noise alone makes no entry.
+    /// The reader stands at the token that ended the stretch, and `begin` is where the
+    /// stretch began.
+    fn stage_bare_key(
+        &self,
+        cx: &mut ParseContext<'_, '_, L>,
+        nodes: &mut Vec<BuildId>,
+        stretch: Vec<BuildId>,
+        begin: &StreamPosition<L>,
+    ) -> ConstructParserResult<L, ()> {
+        if stretch.iter().all(|id| is_noise(cx, *id)) {
+            nodes.extend(stretch);
+            return Ok(());
+        }
+        let run = self.split_key(cx, stretch)?;
+        let end = cx.tokens.position_here();
+        let key = self.stage_key(cx, run.core, begin, &end)?;
+        nodes.extend(run.leading);
+        nodes.push(stage_wrapper(cx, vec![key.group], begin, &end)?);
+        nodes.extend(run.trailing);
+        Ok(())
+    }
+
+    /// Stages the entry of a key that a key-value separator follows, and appends it to the
+    /// list's `nodes` with the noise around it. The separator is the unconsumed token at
+    /// `separator_span`. Leaves the reader at the start of the token that follows the
+    /// entry, and returns what the recovery after misplaced content found this token to be.
+    fn parse_entry_with_value(
+        &mut self,
+        cx: &mut ParseContext<'_, '_, L>,
+        nodes: &mut Vec<BuildId>,
+        stretch: Vec<BuildId>,
+        begin: &StreamPosition<L>,
+        separator_span: SourceSpan<L::SourceOrigin>,
+        after_separator: &StreamPosition<L>,
+    ) -> ConstructParserResult<L, Option<StretchEnd<L>>> {
+        let run = self.split_key(cx, stretch)?;
+        let key_end = cx.tokens.position_here();
+        // An empty key stands right before its separator, past the noise trimmed off it.
+        let begin = if run.core.is_empty() { key_end.clone() } else { begin.clone() };
+        nodes.extend(run.leading);
+        let key = self.stage_key(cx, run.core, &begin, &key_end)?;
+        let mut entry = vec![key.group];
+        entry.extend(run.trailing);
+        if let Some(separator) = self.list.syntax.key_value_separator {
+            entry.push(stage_separator(cx, separator, separator_span)?);
+        }
+        cx.tokens.move_to_position(after_separator);
+
+        entry.push(self.parse_value(cx, &key)?);
+        let mut entry_end = cx.tokens.position_here();
+        let mut noise = Vec::new();
+        let mut found_end = None;
+        if let Err(at) = self.scan_after_value(cx, &mut noise)? {
+            // The key's text where it has one: what a key without text holds is what was
+            // written.
+            let name = key.text.unwrap_or_else(|| String::from(key.span.content()));
+            cx.recover(UnexpectedContentAfterValue::new(name), at)?;
+            entry.append(&mut noise);
+            let (misplaced, end) = self.read_to_entry_separator(cx)?;
+            entry.extend(misplaced);
+            found_end = Some(end);
+            entry_end = cx.tokens.position_here();
+        }
+        nodes.push(stage_wrapper(cx, entry, &begin, &entry_end)?);
+        nodes.append(&mut noise);
+        Ok(found_end)
+    }
+
+    /// A stretch as a key, with the noise at its ends split off if the list trims keys.
+    fn split_key(
+        &self,
+        cx: &mut ParseContext<'_, '_, L>,
+        stretch: Vec<BuildId>,
+    ) -> ConstructParserResult<L, TrimmedRun> {
+        if self.list.syntax.trim_key_whitespace {
+            trim_run(cx, stretch)
+        } else {
+            Ok(TrimmedRun { leading: Vec::new(), core: stretch, trailing: Vec::new() })
+        }
+    }
+
+    /// Stages the group of a key, and checks the key if the list restricts it to plain
+    /// characters. `begin` and `end` delimit the stretch it was read from.
+    fn stage_key(
+        &self,
+        cx: &mut ParseContext<'_, '_, L>,
+        key_nodes: Vec<BuildId>,
+        begin: &StreamPosition<L>,
+        end: &StreamPosition<L>,
+    ) -> ConstructParserResult<L, Key<L>> {
+        if self.list.keys_as_plain_characters {
+            let offending = key_nodes
+                .iter()
+                .filter_map(|id| cx.staged_nodes().get(*id))
+                .find(|view| !matches!(view.kind(), NodeKind::Chars { .. }))
+                .map(|view| view.span().clone());
+            if let Some(span) = offending {
+                cx.recover(KeyNotPlainCharacters::new(), span)?;
+            }
+        }
+        let text = key_text(cx, &key_nodes);
+        let span = wrapper_span(cx, &key_nodes, begin, end)?;
+        let group = stage_wrapper(cx, key_nodes, begin, end)?;
+        Ok(Key { group, span, text })
+    }
+
+    /// Runs the argument parser of the key's value right after the key-value separator, as
+    /// [`parse_declared_arguments`](super::parse_declared_arguments) runs an argument
+    /// parser, and stages the value node.
+    ///
+    /// The arguments owner stays the callable whose argument the list is: the value specs
+    /// belong to it ([§dd-dr:standalone-arguments]).
+    fn parse_value(
+        &mut self,
+        cx: &mut ParseContext<'_, '_, L>,
+        key: &Key<L>,
+    ) -> ConstructParserResult<L, BuildId> {
+        let value_spec = key
+            .text
+            .as_deref()
+            .and_then(|text| self.list.keys.get(text))
+            .unwrap_or(&self.list.unknown_key_value);
+        let value_spec = Arc::clone(value_spec);
+        let value_state = match &value_spec.parsing_state_delta {
+            Some(delta) => cx.derive_state(delta)?,
+            None => Arc::clone(&cx.state),
+        };
+        let list_state = Arc::clone(&cx.state);
+        let begin = cx.tokens.position_here();
+        let frame = Frame {
+            title: FrameTitle::Quoted { label: "value of key", name: key.span.clone() },
+            span: cx.here(),
+        };
+        let parsed = cx.with_frame(frame, |cx| {
+            cx.with_parsing_state(value_state, |cx| {
+                // The default value parser also needs the state of the list, to tell which
+                // specials hide a separator for the list and which for this value alone.
+                let parser: &dyn Any = &*value_spec.parser;
+                match parser.downcast_ref::<KeyValsValueArgumentParser<L>>() {
+                    Some(parser) => parser.parse_value(cx, Some(&list_state)).map(Some),
+                    None => value_spec.parser.parse_argument(cx, &value_spec),
+                }
+            })
+        })?;
+
+        let (children, argument) = match parsed {
+            Some(region) => {
+                let count = region.nodes.len() as u32;
+                let argument = ParsedArgument::provided(
+                    Arc::clone(&value_spec),
+                    ChildRegion::new(0..count, region.content),
+                    region.ext,
+                );
+                (region.nodes, argument)
+            }
+            None => (Vec::new(), ParsedArgument::absent(Arc::clone(&value_spec))),
+        };
+        let Some(form) = &self.list.standalone_arguments_form else {
+            unreachable!("a list with a key-value separator and no form does not run")
+        };
+        let kind = NodeKind::callable(CallableData {
+            callable_type: form.callable_type,
+            name: "".into(),
+            spec: self.standalone_spec(cx, &value_spec),
+            arguments: ParsedArguments::from(vec![argument]),
+            slots: ParsedSlots::empty(),
+            invocation_syntax: form.invocation_syntax.clone(),
+        });
+        let end = if children.is_empty() { begin.clone() } else { cx.tokens.position_here() };
+        let span = wrapper_span(cx, &children, &begin, &end)?;
+        cx.stage_node(kind, span.clone(), Arc::clone(&cx.state), children)
+            .map_err(|error| cx.staging_error(error, span))
+    }
+
+    /// The spec of a value node, shared by the entries of this list that use the same value
+    /// spec.
+    fn standalone_spec(
+        &mut self,
+        cx: &ParseContext<'_, '_, L>,
+        value_spec: &Arc<ArgumentSpec<L>>,
+    ) -> Arc<dyn CallableSpec<L>> {
+        let known = self.standalone_specs.iter().find(|(known, _)| Arc::ptr_eq(known, value_spec));
+        if let Some((_, spec)) = known {
+            return Arc::clone(spec);
+        }
+        let spec: Arc<dyn CallableSpec<L>> = Arc::new(StandaloneArgumentsSpec::new(
+            cx.arguments_owner(),
+            [Arc::clone(value_spec)],
+        ));
+        self.standalone_specs.push((Arc::clone(value_spec), Arc::clone(&spec)));
+        spec
+    }
+
+    /// Checks that the entry ends after its value. The whitespace and comments read on the
+    /// way are appended to `noise`.
+    ///
+    /// `Ok(Ok(()))` if a separator, the end of the list or the end of the input follows; the
+    /// reader then stands at the start of that token. `Ok(Err(span))` if something else
+    /// follows, at `span`; the reader then stands before it, its pre-space included.
+    #[allow(clippy::type_complexity)]
+    fn scan_after_value(
+        &self,
+        cx: &mut ParseContext<'_, '_, L>,
+        noise: &mut Vec<BuildId>,
+    ) -> ConstructParserResult<L, Result<(), SourceSpan<L::SourceOrigin>>> {
+        let trim = self.list.syntax.trim_value_whitespace;
+        let next = if trim {
+            let scanned = scan_trimmed_noise(cx)?;
+            noise.extend(scanned.nodes);
+            scanned.next
+        } else {
+            let state = Arc::clone(&cx.state);
+            cx.probe_token(&state)?
+        };
+        // A token that cannot be read is content; the content loop diagnoses it.
+        let Some(next) = next else { return Ok(Err(cx.here())) };
+        let ends_entry = match cx.tokens.token_kind(&next) {
+            TokenKind::Char(c) => c == self.list.syntax.entry_separator,
+            TokenKind::GroupClose { .. } | TokenKind::EndOfStream => true,
+            _ => false,
+        };
+        if !ends_entry {
+            return Ok(Err(cx.tokens.source_span_of(&next)));
+        }
+        if !trim {
+            let pre_space = cx.tokens.source_span_between(
+                &next,
+                TokenEdge::StartBeforePreSpace,
+                TokenEdge::Start,
+            );
+            if !pre_space.is_empty() {
+                return Ok(Err(pre_space));
+            }
+        }
+        stage_pre_space(cx, noise, &next)?;
+        cx.tokens.move_to(&next, TokenEdge::Start);
+        Ok(Ok(()))
+    }
+
+    /// Recovery after [`UnexpectedContentAfterValue`]: the nodes up to the next entry
+    /// separator or the end of the list, and which of the two it is. A key-value separator is
+    /// content here.
+    fn read_to_entry_separator(
+        &self,
+        cx: &mut ParseContext<'_, '_, L>,
+    ) -> ConstructParserResult<L, (Vec<BuildId>, StretchEnd<L>)> {
+        let entry_separator = self.list.syntax.entry_separator;
+        let stop = |token: &Token<L>, reader: &dyn TokenReader<'_, L>| {
+            Ok(matches!(reader.token_kind(token), TokenKind::Char(c) if c == entry_separator))
+        };
+        let state = Arc::clone(&cx.state);
+        let stop = StopSpec::at_token(TokenStopKind::Predicate(&stop), false);
+        let outcome = run_nodes(cx, state, stop, ChildStateSpec::inherit())?;
+        let end = self.stretch_end(cx, outcome.stop, &outcome.state, Some(Separator::Entry))?;
+        Ok((outcome.nodes, end))
+    }
+}
+
+/// A staged key.
+struct Key<L: Lang> {
+    group: BuildId,
+    span: SourceSpan<L::SourceOrigin>,
+    /// `None` if the key contains a callable.
+    text: Option<String>,
+}
+
+// --- the default value parser -------------------------------------------------------------
+
+/// The default parser for a value of a key-value list.
+///
+/// A [`KeyValsArgumentParser`] creates this parser from its [`KeyValsSyntax`], and uses it
+/// for every key without a spec of its own.
+/// [`KeyValsArgumentParser::value_parser`] returns it, to build an [`ArgumentSpec`] with
+/// another parsing state for the value of a key. There is no other way to create one.
+///
+/// # What a value is
+///
+/// - **A group**, if one of the delimiters in [`KeyValsSyntax::value_group`] opens at the
+///   value: `title={a, b}`. The content of the value is the children of the group.
+///   Whatever follows the closing delimiter is not part of the value.
+/// - **Everything up to the next entry separator** or to the end of the list, otherwise:
+///   `width=5cm`. The same delimiters protect a separator inside such a value, so
+///   `label=a{b,c}d` is one value.
+///
+/// Whitespace and comments around the value are not part of its content if
+/// [`KeyValsSyntax::trim_value_whitespace`] is set. They are nodes of the argument's region,
+/// next to the content. If it is not set, they are content, and the opening delimiter of a
+/// group must follow the key-value separator immediately.
+///
+/// The value is never absent. A value with nothing in it (`title=`) is provided, with empty
+/// content.
+pub struct KeyValsValueArgumentParser<L: Lang> {
+    entry_separator: char,
+    trim_whitespace: bool,
+    value_group: KeyValsValueGroup<L>,
+}
+
+impl<L: LangHasGroups> KeyValsValueArgumentParser<L>
+where
+    ArgumentExt<L>: Default,
+    L::InvocationSyntax: FromInvocation<L>,
+{
+    /// Reads a value under `cx.state`. `list_state` is the interior state of the list that
+    /// the value belongs to, which decides whether specials that hide a separator are worth
+    /// a warning ([`SeparatorReadAsSpecials`]); `None` records no such warning.
+    fn parse_value(
+        &self,
+        cx: &mut ParseContext<'_, '_, L>,
+        list_state: Option<&Arc<ParsingState<L>>>,
+    ) -> ConstructParserResult<L, ParsedArgumentNodes<L>> {
+        let state = self.value_state(cx)?;
+        cx.with_parsing_state(state, |cx| {
+            let mut noise = if self.trim_whitespace {
+                scan_trimmed_noise(cx)?
+            } else {
+                peek_adjacent_argument(cx)?
+            };
+            let open = noise.next.as_ref().and_then(|next| match cx.tokens.token_kind(next) {
+                TokenKind::GroupOpen { rule, .. }
+                    if self.value_group.contains(rule, &cx.state) =>
+                {
+                    Some((next.clone(), Arc::clone(rule)))
+                }
+                _ => None,
+            });
+            match open {
+                Some((open, rule)) => {
+                    stage_pre_space(cx, &mut noise.nodes, &open)?;
+                    self.parse_group_value(cx, noise.nodes, &open, rule)
+                }
+                None => self.parse_plain_value(cx, noise.nodes, list_state),
+            }
+        })
+    }
+
+    /// The state a value is read under: `cx.state`, with those of the parser's own rules
+    /// added that it does not recognize.
+    ///
+    /// A pair that the state already reads is left alone rather than shadowed by a temporary
+    /// rule: only a descent into a group of the state's *own* rules ends the scope of the
+    /// temporary rules in force, and with it the closing delimiter of the list
+    /// (`title=\textbf{a]b}`).
+    fn value_state(
+        &self,
+        cx: &mut ParseContext<'_, '_, L>,
+    ) -> ConstructParserResult<L, Arc<ParsingState<L>>> {
+        let KeyValsValueGroup::Rules(rules) = &self.value_group else {
+            return Ok(Arc::clone(&cx.state));
+        };
+        let missing: Vec<Arc<GroupRule<L>>> = rules
+            .iter()
+            .filter(|rule| !reads_group_rule(&cx.state, rule))
+            .map(Arc::clone)
+            .collect();
+        if missing.is_empty() {
+            return Ok(Arc::clone(&cx.state));
+        }
+        // Setting the temporary rules replaces the list, so the ones in force are repeated.
+        // Under a state that reads no delimiter at all, none is in force: groups are turned
+        // on for the parser's own pairs alone.
+        let overrides = if cx.state.rules().groups_enabled() {
+            let mut temporary = cx.state.rules().temporary_group_rules().to_vec();
+            temporary.extend(missing);
+            GroupOverrides { temporary: Some(temporary), ..GroupOverrides::default() }
+        } else {
+            GroupOverrides {
+                enabled: Some(true),
+                rules: Some(Vec::new()),
+                temporary: Some(missing),
+                ..GroupOverrides::default()
+            }
+        };
+        cx.derive_state(&temporary_rules_delta(overrides))
+    }
+
+    /// A value that is one group, opened by the unconsumed token `open`.
+    fn parse_group_value(
+        &self,
+        cx: &mut ParseContext<'_, '_, L>,
+        mut nodes: Vec<BuildId>,
+        open: &Token<L>,
+        rule: Arc<GroupRule<L>>,
+    ) -> ConstructParserResult<L, ParsedArgumentNodes<L>> {
+        cx.tokens.move_to(open, TokenEdge::EndPastPostSpace);
+        let base = match self.protected_contents_delta(&cx.state, &rule) {
+            Some(delta) => cx.derive_state(&delta)?,
+            None => Arc::clone(&cx.state),
+        };
+        let (group, _delta) =
+            cx.parse_group(base, open, rule, ChildStateSpec::inherit(), None)?;
+        let child_count = staged_child_count(cx, group);
+        nodes.push(group);
+        Ok(ParsedArgumentNodes::new(
+            nodes,
+            ContentNodes::InChildrenOf(group, 0..child_count),
+            Default::default(),
+        ))
+    }
+
+    /// A value without delimiters, up to the next entry separator or the end of the list.
+    fn parse_plain_value(
+        &self,
+        cx: &mut ParseContext<'_, '_, L>,
+        mut nodes: Vec<BuildId>,
+        list_state: Option<&Arc<ParsingState<L>>>,
+    ) -> ConstructParserResult<L, ParsedArgumentNodes<L>> {
+        let hidden_separators = RefCell::new(Vec::new());
+        let stop = |token: &Token<L>, reader: &dyn TokenReader<'_, L>| {
+            hidden_separators
+                .borrow_mut()
+                .extend(HiddenSeparator::at(token, reader, self.entry_separator));
+            Ok(matches!(
+                reader.token_kind(token),
+                TokenKind::Char(c) if c == self.entry_separator
+            ))
+        };
+        // A group of the parser's own rules protects its contents from the list's
+        // delimiters, as the group of a delimited value does.
+        let group_state = |state: &Arc<ParsingState<L>>,
+                           token: &Token<L>,
+                           reader: &dyn TokenReader<'_, L>| {
+            let TokenKind::GroupOpen { rule, .. } = reader.token_kind(token) else {
+                return Ok(Arc::clone(state));
+            };
+            match self.protected_contents_delta(state, rule) {
+                Some(delta) => state.derived(&delta).map(Arc::new).map_err(|error| {
+                    ParseError::new(
+                        HookFailed::new(format!("{error}"), None).with_cause(error),
+                        reader.source_span_of(token),
+                    )
+                }),
+                None => Ok(Arc::clone(state)),
+            }
+        };
+        let child_states = ChildStateSpec {
+            group: GroupChildState::Compute(&group_state),
+            invocation: InvocationChildState::Inherit,
+        };
+        let state = Arc::clone(&cx.state);
+        let stop = StopSpec::at_token(TokenStopKind::Predicate(&stop), false);
+        let outcome = run_nodes(cx, state, stop, child_states)?;
+        if let Some(list_state) = list_state {
+            warn_hidden_separators(cx, list_state, hidden_separators.into_inner());
+        }
+
+        nodes.extend(outcome.nodes);
+        let run = if self.trim_whitespace {
+            trim_run(cx, nodes)?
+        } else {
+            TrimmedRun { leading: Vec::new(), core: nodes, trailing: Vec::new() }
+        };
+        let start = run.leading.len() as u32;
+        let end = start + run.core.len() as u32;
+        let mut nodes = run.leading;
+        nodes.extend(run.core);
+        nodes.extend(run.trailing);
+        Ok(ParsedArgumentNodes::new(
+            nodes,
+            ContentNodes::InRegion(start..end),
+            Default::default(),
+        ))
+    }
+
+    /// The delta to apply to `state` before the descent into a group of `rule`, if this is
+    /// a temporary rule of the parser's own: its contents keep this pair alone, as those of
+    /// the rule-form argument parsers do (`probe_minted_group`). Entering a group of a
+    /// temporary rule would otherwise keep all the temporary rules in force, the list's own
+    /// delimiters among them, and `{a]b}` would not protect the `]`.
+    ///
+    /// `None` for any other group, whose descent needs no help.
+    fn protected_contents_delta(
+        &self,
+        state: &ParsingState<L>,
+        rule: &Arc<GroupRule<L>>,
+    ) -> Option<ParsingStateDelta<L>> {
+        let is_own = matches!(
+            &self.value_group,
+            KeyValsValueGroup::Rules(rules) if rules.iter().any(|own| own == rule)
+        );
+        let temporaries = state.rules().temporary_group_rules();
+        let is_temporary = temporaries.iter().any(|temporary| Arc::ptr_eq(temporary, rule));
+        (is_own && is_temporary && temporaries.len() > 1).then(|| {
+            temporary_rules_delta(GroupOverrides {
+                temporary: Some(vec![Arc::clone(rule)]),
+                ..GroupOverrides::default()
+            })
+        })
+    }
+}
+
+impl<L: LangHasGroups> ArgumentParser<L> for KeyValsValueArgumentParser<L>
+where
+    ArgumentExt<L>: Default,
+    L::InvocationSyntax: FromInvocation<L>,
+{
+    fn parse_argument(
+        &self,
+        cx: &mut ParseContext<'_, '_, L>,
+        _spec: &ArgumentSpec<L>,
+    ) -> ConstructParserResult<L, Option<ParsedArgumentNodes<L>>> {
+        self.parse_value(cx, None).map(Some)
+    }
+
+    /// An empty value is a value.
+    fn can_match_empty(&self) -> bool {
+        true
+    }
+}
+
+/// Whether `state` reads the delimiters of `rule` as this very pair.
+fn reads_group_rule<L: Lang>(state: &ParsingState<L>, rule: &GroupRule<L>) -> bool {
+    state
+        .prefix_table()
+        .and_then(|table| table.match_at(&rule.open))
+        .and_then(|entry| entry.open())
+        .is_some_and(|open| **open == *rule)
+}
+
+fn temporary_rules_delta<L: LangHasGroups>(groups: GroupOverrides<L>) -> ParsingStateDelta<L> {
+    ParsingStateDelta::new()
+        .rules(TokenRulesOverrides { groups, ..TokenRulesOverrides::default() })
+}
+
+// --- specials that hide a separator ---------------------------------------------------------
+
+/// A specials token that begins with a separator of the list ([`SeparatorReadAsSpecials`]).
+struct HiddenSeparator<L: Lang> {
+    separator: char,
+    specials: String,
+    span: SourceSpan<L::SourceOrigin>,
+}
+
+impl<L: Lang> HiddenSeparator<L> {
+    fn at(
+        token: &Token<L>,
+        reader: &dyn TokenReader<'_, L>,
+        separator: char,
+    ) -> Option<HiddenSeparator<L>> {
+        match reader.token_kind(token) {
+            TokenKind::Specials { name, .. } if name.starts_with(separator) => {
+                Some(HiddenSeparator {
+                    separator,
+                    specials: name.into(),
+                    span: reader.source_span_of(token),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Records the [`SeparatorReadAsSpecials`] warnings of one content run. `list_state` is the
+/// interior state of the list: a separator that only another state reads as specials is the
+/// decision of whoever set up that state.
+// Pushed rather than reported through `recover`: a warning never aborts a parse (the
+// `DescentLimitApproaching` path of `parse_construct`).
+fn warn_hidden_separators<L: Lang>(
+    cx: &mut ParseContext<'_, '_, L>,
+    list_state: &ParsingState<L>,
+    hidden_separators: Vec<HiddenSeparator<L>>,
+) {
+    for HiddenSeparator { separator, specials, span } in hidden_separators {
+        if !list_state.trigger_chars().is_some_and(|chars| chars.may_start(separator)) {
+            continue;
+        }
+        let frames = cx.session.snapshot_frames();
+        cx.session.diagnostics.push(Diagnostic::from_parts(
+            Severity::Warning,
+            Box::new(SeparatorReadAsSpecials::new(separator, specials)),
+            span,
+            frames,
+        ));
+    }
+}
+
+// --- helpers over runs of nodes ---------------------------------------------------------------
+
+/// Runs the content loop, and checks what the driver's nodes parser returns besides the
+/// outcome, as `GroupParser` does ([§dd-dr:panic-policy]).
+fn run_nodes<'a, 'p, L: Lang>(
+    cx: &mut ParseContext<'a, '_, L>,
+    state: Arc<ParsingState<L>>,
+    stop: StopSpec<'p, L>,
+    child_states: ChildStateSpec<'p, L>,
+) -> ConstructParserResult<L, NodesOutcome<L>>
+where
+    'a: 'p,
+    L::InvocationSyntax: FromInvocation<L>,
+{
+    let (outcome, delta) = cx.parse_nodes(state, stop, child_states)?;
+    if delta.is_some() {
+        return Err(cx.implementation_error_with_kind(
+            ImplementationErrorKind::UnexpectedStateDelta,
+            "Invalid state delta returned by the nodes parser from \
+             ‘ParseDriver::make_nodes_parser’: a nodes parser must return no \
+             state delta",
+            cx.here(),
+        ));
+    }
+    if matches!(outcome.stop, StopCause::NodeCondition) {
+        return Err(invalid_stop_cause(cx, "NodeCondition"));
+    }
+    Ok(outcome)
+}
+
+fn invalid_stop_cause<L: Lang>(
+    cx: &ParseContext<'_, '_, L>,
+    cause: &str,
+) -> ParseError<L::SourceOrigin> {
+    cx.implementation_error_with_kind(
+        ImplementationErrorKind::InvalidStopCause,
+        format!(
+            "Invalid stop cause ‘{cause}’ returned by the nodes parser from \
+             ‘ParseDriver::make_nodes_parser’: a nodes parser may stop at a condition only \
+             if its stop specification sets one that matches"
+        ),
+        cx.here(),
+    )
+}
+
+/// [`scan_argument_noise`], extended to whitespace that `cx.state` reads as characters:
+/// trimming is about [`char::is_whitespace`], not about the whitespace rules in force (a
+/// raw-text state has none). A paragraph break is noise where the driver records it as
+/// whitespace characters, as it is for [`is_noise`]; where the driver makes a callable of
+/// it, the scan stops there.
+fn scan_trimmed_noise<L: Lang>(
+    cx: &mut ParseContext<'_, '_, L>,
+) -> ConstructParserResult<L, ArgumentNoise<L>> {
+    let mut noise = scan_argument_noise(cx)?;
+    let state = Arc::clone(&cx.state);
+    loop {
+        let begin = cx.tokens.position_here();
+        let mut text = Some(String::new());
+        while let Some(next) = noise.next.take() {
+            match cx.tokens.token_kind(&next) {
+                TokenKind::Char(c) if c.is_whitespace() => {
+                    push_token_text(&mut text, cx, &next, c.encode_utf8(&mut [0; 4]));
+                    cx.tokens.move_to(&next, TokenEdge::EndPastPostSpace);
+                    noise.next = cx.probe_token(&state)?;
+                }
+                _ => {
+                    noise.next = Some(next);
+                    break;
+                }
+            }
+        }
+        let text = text.unwrap_or_default();
+        if !text.is_empty() {
+            let span = cx.source_span_within(&begin, &cx.tokens.position_here())?;
+            let content = match L::OBEYS_SPAN_TILING {
+                true => TextContent::Spanned(span.span()),
+                false => TextContent::Owned(text.into()),
+            };
+            noise.nodes.push(stage(cx, NodeKind::chars(content), span)?);
+        } else {
+            let Some(next) = noise.next.clone() else { return Ok(noise) };
+            if !matches!(cx.tokens.token_kind(&next), TokenKind::ParagraphBreak) {
+                return Ok(noise);
+            }
+            // The node that the content loop would stage (`NodesParser`).
+            let span = cx.tokens.source_span_of(&next);
+            let kind = cx.driver.make_paragraph_break_node(&cx.state, &span);
+            if !is_noise_kind(&kind, &span) {
+                return Ok(noise);
+            }
+            stage_pre_space(cx, &mut noise.nodes, &next)?;
+            noise.nodes.push(stage(cx, kind, span)?);
+            cx.tokens.move_to(&next, TokenEdge::EndPastPostSpace);
+        }
+        let more = scan_argument_noise(cx)?;
+        noise.nodes.extend(more.nodes);
+        noise.next = more.next;
+    }
+}
+
+/// A run of sibling nodes with the whitespace and comments at its ends split off.
+struct TrimmedRun {
+    leading: Vec<BuildId>,
+    core: Vec<BuildId>,
+    trailing: Vec<BuildId>,
+}
+
+/// Splits the noise off both ends of a run: the noise nodes there, and the whitespace at
+/// the edges of the characters nodes that remain outermost. A run of noise alone is all
+/// `leading`.
+fn trim_run<L: Lang>(
+    cx: &mut ParseContext<'_, '_, L>,
+    mut nodes: Vec<BuildId>,
+) -> ConstructParserResult<L, TrimmedRun> {
+    let start = nodes.iter().position(|id| !is_noise(cx, *id)).unwrap_or(nodes.len());
+    let mut core = nodes.split_off(start);
+    let mut leading = nodes;
+    let end = core.iter().rposition(|id| !is_noise(cx, *id)).map_or(0, |last| last + 1);
+    let mut trailing = core.split_off(end);
+
+    if let Some(first) = core.first_mut() {
+        let leading_whitespace = |text: &str| text.len() - text.trim_start().len();
+        if let Some((space, rest)) = cut_chars(cx, *first, leading_whitespace)? {
+            leading.push(space);
+            *first = rest;
+        }
+    }
+    if let Some(last) = core.last_mut() {
+        if let Some((rest, space)) = cut_chars(cx, *last, |text| text.trim_end().len())? {
+            *last = rest;
+            trailing.insert(0, space);
+        }
+    }
+    Ok(TrimmedRun { leading, core, trailing })
+}
+
+/// Whether a staged node is trimmable: a comment, or characters that are all whitespace.
+fn is_noise<L: Lang>(cx: &ParseContext<'_, '_, L>, id: BuildId) -> bool {
+    cx.staged_nodes().get(id).is_some_and(|view| is_noise_kind(view.kind(), view.span()))
+}
+
+fn is_noise_kind<L: Lang>(kind: &NodeKind<L>, span: &SourceSpan<L::SourceOrigin>) -> bool {
+    match kind {
+        NodeKind::Comment { .. } => true,
+        NodeKind::Chars { content } => {
+            content.resolve(span.source()).chars().all(char::is_whitespace)
+        }
+        _ => false,
+    }
+}
+
+/// Cuts a staged characters node in two at the byte offset that `offset` answers for its
+/// text, and stages the two pieces under the state the node was read under. The node itself
+/// is never claimed, and the tree builder drops it.
+///
+/// `None` if the node does not hold characters, if one of the pieces would be empty, or if
+/// the node cannot be cut.
+///
+/// A piece of span-backed content gets its exact span. A piece of owned content gets the
+/// whole span of the node, since owned text has no byte mapping into the source (the rule
+/// of `extract` for its pieces). Two siblings with one span would break the law of a
+/// language that obeys span tiling, so owned content is not cut there: it is text that a
+/// construct parser generated, and it stays whole.
+fn cut_chars<L: Lang>(
+    cx: &mut ParseContext<'_, '_, L>,
+    id: BuildId,
+    offset: impl Fn(&str) -> usize,
+) -> ConstructParserResult<L, Option<(BuildId, BuildId)>> {
+    let staged = cx.staged_nodes();
+    let Some(view) = staged.get(id) else { return Ok(None) };
+    let NodeKind::Chars { content } = view.kind() else { return Ok(None) };
+    let node_span = view.span();
+    let text = content.resolve(node_span.source());
+    let at = offset(text);
+    let Some((before, after)) = text.split_at_checked(at) else { return Ok(None) };
+    if before.is_empty() || after.is_empty() {
+        return Ok(None);
+    }
+    let pieces = match content {
+        TextContent::Spanned(span) => {
+            let piece = |start: usize, end: usize| {
+                let span = SourceSpan::new(node_span.source(), start..end);
+                (TextContent::Spanned(span.span()), span)
+            };
+            let cut = span.start() + at;
+            [piece(span.start(), cut), piece(cut, span.end())]
+        }
+        TextContent::Owned(_) if L::OBEYS_SPAN_TILING => return Ok(None),
+        TextContent::Owned(_) => {
+            [before, after].map(|text| (TextContent::Owned(text.into()), node_span.clone()))
+        }
+    };
+    let state = Arc::clone(view.parsing_state());
+    let [before, after] = pieces.map(|(content, span)| {
+        cx.stage_node(NodeKind::chars(content), span.clone(), Arc::clone(&state), Vec::new())
+            .map_err(|error| cx.staging_error(error, span))
+    });
+    Ok(Some((before?, after?)))
+}
+
+/// The text of a key: its nodes flattened as
+/// [`content_as_chars`](crate::extract::content_as_chars) flattens them. `None` if the key
+/// contains a callable, which has no text.
+fn key_text<L: Lang>(cx: &ParseContext<'_, '_, L>, nodes: &[BuildId]) -> Option<String> {
+    fn push<L: Lang>(
+        cx: &ParseContext<'_, '_, L>,
+        view: StagedNodeView<'_, L>,
+        text: &mut String,
+    ) -> Option<()> {
+        match view.kind() {
+            NodeKind::Chars { content } => {
+                text.push_str(content.resolve(view.span().source()));
+                Some(())
+            }
+            NodeKind::Comment { .. } => Some(()),
+            NodeKind::Group(_) | NodeKind::List => push_all(cx, view.children(), text),
+            NodeKind::Callable(_) => None,
+        }
+    }
+    fn push_all<L: Lang>(
+        cx: &ParseContext<'_, '_, L>,
+        nodes: &[BuildId],
+        text: &mut String,
+    ) -> Option<()> {
+        nodes
+            .iter()
+            .filter_map(|id| cx.staged_nodes().get(*id))
+            .try_for_each(|view| push(cx, view, text))
+    }
+    let mut text = String::new();
+    push_all(cx, nodes, &mut text)?;
+    Some(text)
+}
+
+/// Stages the characters node of the separator token at `span`.
+fn stage_separator<L: Lang>(
+    cx: &mut ParseContext<'_, '_, L>,
+    separator: char,
+    span: SourceSpan<L::SourceOrigin>,
+) -> ConstructParserResult<L, BuildId> {
+    // Only span tiling makes a token's span spell its character; see `push_token_text`.
+    let content = match L::OBEYS_SPAN_TILING {
+        true => TextContent::Spanned(span.span()),
+        false => TextContent::Owned(String::from(separator).into()),
+    };
+    stage(cx, NodeKind::chars(content), span)
+}
+
+/// Stages an entry or a key: a group without a class and with empty delimiters over
+/// `children`. `begin` and `end` delimit where the children were read ([`wrapper_span`]).
+fn stage_wrapper<L: Lang>(
+    cx: &mut ParseContext<'_, '_, L>,
+    children: Vec<BuildId>,
+    begin: &StreamPosition<L>,
+    end: &StreamPosition<L>,
+) -> ConstructParserResult<L, BuildId> {
+    let span = wrapper_span(cx, &children, begin, end)?;
+    let data = GroupData::untyped(TextContent::empty(), TextContent::empty());
+    cx.stage_node(NodeKind::group(data), span.clone(), Arc::clone(&cx.state), children)
+        .map_err(|error| cx.staging_error(error, span))
+}
+
+/// The span of a node without delimiters over `children`, which were read between `begin`
+/// and `end`.
+///
+/// Where the language obeys span tiling, it is the stretch from the first child to the
+/// last: noise trimmed off the children lies between the two positions but not in the node.
+/// Otherwise the spans of the children have no known relation, and the span is what the
+/// reader describes for the two positions. Children that do not lie in order in one source
+/// take the same way; the tree builder reports them.
+fn wrapper_span<L: Lang>(
+    cx: &ParseContext<'_, '_, L>,
+    children: &[BuildId],
+    begin: &StreamPosition<L>,
+    end: &StreamPosition<L>,
+) -> ConstructParserResult<L, SourceSpan<L::SourceOrigin>> {
+    if L::OBEYS_SPAN_TILING {
+        let staged = cx.staged_nodes();
+        let first = children.first().and_then(|id| staged.get(*id)).map(|view| view.span());
+        let last = children.last().and_then(|id| staged.get(*id)).map(|view| view.span());
+        if let (Some(first), Some(last)) = (first, last) {
+            if first.same_source(last) && first.start() <= last.end() {
+                return Ok(SourceSpan::new(first.source(), first.start()..last.end()));
+            }
+        }
+    }
+    cx.source_span_within(begin, end)
+}
+
+// --- trait impls of the configuration types -------------------------------------------------
+
+// Manual impls: derives would demand `L:` bounds although only associated types (already
+// bounded in `Lang`) and `Arc`s are stored.
+
+impl<L: Lang> KeyValsValueGroup<L> {
+    /// Whether a group opened by `rule` under `state` delimits a value. An equal rule of the
+    /// state itself counts as one of the parser's own
+    /// ([`KeyValsValueArgumentParser::value_state`]). In the class form, only the state's own
+    /// rules count: the delimiters that the list minted are temporary rules, and they may
+    /// have the same class.
+    fn contains(&self, rule: &GroupRule<L>, state: &ParsingState<L>) -> bool {
+        match self {
+            KeyValsValueGroup::Class(group_type) => {
+                rule.group_type == *group_type
+                    && state.rules().group_rules().iter().any(|declared| **declared == *rule)
+            }
+            KeyValsValueGroup::Rules(rules) => rules.iter().any(|own| **own == *rule),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, KeyValsValueGroup::Rules(rules) if rules.is_empty())
+    }
+}
+
+impl<L: Lang> Clone for KeyValsValueGroup<L> {
+    fn clone(&self) -> Self {
+        match self {
+            KeyValsValueGroup::Class(group_type) => KeyValsValueGroup::Class(*group_type),
+            KeyValsValueGroup::Rules(rules) => KeyValsValueGroup::Rules(rules.clone()),
+        }
+    }
+}
+
+impl<L: Lang> fmt::Debug for KeyValsValueGroup<L> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            KeyValsValueGroup::Class(group_type) => {
+                f.debug_tuple("Class").field(group_type).finish()
+            }
+            KeyValsValueGroup::Rules(rules) => f.debug_tuple("Rules").field(rules).finish(),
+        }
+    }
+}
+
+impl<L: Lang> Clone for KeyValsSyntax<L> {
+    fn clone(&self) -> Self {
+        KeyValsSyntax {
+            entry_separator: self.entry_separator,
+            key_value_separator: self.key_value_separator,
+            trim_key_whitespace: self.trim_key_whitespace,
+            trim_value_whitespace: self.trim_value_whitespace,
+            value_group: self.value_group.clone(),
+        }
+    }
+}
+
+impl<L: Lang> fmt::Debug for KeyValsSyntax<L> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyValsSyntax")
+            .field("entry_separator", &self.entry_separator)
+            .field("key_value_separator", &self.key_value_separator)
+            .field("trim_key_whitespace", &self.trim_key_whitespace)
+            .field("trim_value_whitespace", &self.trim_value_whitespace)
+            .field("value_group", &self.value_group)
+            .finish()
+    }
+}
+
+impl<L: Lang> Clone for StandaloneArgumentsForm<L> {
+    fn clone(&self) -> Self {
+        StandaloneArgumentsForm {
+            callable_type: self.callable_type,
+            invocation_syntax: self.invocation_syntax.clone(),
+        }
+    }
+}
+
+impl<L: Lang> fmt::Debug for StandaloneArgumentsForm<L> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StandaloneArgumentsForm")
+            .field("callable_type", &self.callable_type)
+            .field("invocation_syntax", &self.invocation_syntax)
+            .finish()
+    }
+}
+
+impl<L: Lang> fmt::Debug for PlainForm<L> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PlainForm")
+            .field("unwrap_lone_group", &self.unwrap_lone_group)
+            .finish()
+    }
+}
+
+impl<L: Lang> fmt::Debug for KeyValsArgumentParser<L> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("KeyValsArgumentParser");
+        match &self.form {
+            GroupArgumentForm::Class(group_type) => s.field("group_type", group_type),
+            GroupArgumentForm::Rules(rules) => s.field("rules", rules),
+        };
+        s.field("syntax", &self.syntax)
+            .field("optional", &self.optional)
+            .field("require_adjacent", &self.require_adjacent)
+            .field("plain_form", &self.plain_form)
+            .field("keys_as_plain_characters", &self.keys_as_plain_characters)
+            .field("standalone_arguments_form", &self.standalone_arguments_form)
+            .field("keys", &self.keys)
+            .field("unknown_key_value", &self.unknown_key_value)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<L: Lang> fmt::Debug for KeyValsValueArgumentParser<L> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyValsValueArgumentParser")
+            .field("entry_separator", &self.entry_separator)
+            .field("trim_whitespace", &self.trim_whitespace)
+            .field("value_group", &self.value_group)
+            .finish()
+    }
+}

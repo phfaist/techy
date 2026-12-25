@@ -24,6 +24,10 @@
 //! [`argument_specs`](crate::latexlike::argument_specs), and used directly by the
 //! one-liners [`Package::define_macro`] and [`Package::define_environment`].
 //!
+//! [`StandaloneArgumentsSpec`] is the one spec that defines nothing: a parser creates it
+//! during the parse, for a node that records arguments on their own, with no command or
+//! specials in front of them.
+//!
 //! # Where definitions are stored
 //!
 //! A store of definitions is a [`SpecsProvider`]. Three implementations ship:
@@ -105,5 +109,6 @@ pub use crate::scopes::{
     SymbolEntry,
 };
 pub use crate::spec::{
-    ArgumentSpec, CallableSpec, IntoArgumentParser, IntoCallableSpec, StdCallableSpec,
+    ArgumentSpec, CallableSpec, IntoArgumentParser, IntoCallableSpec, StandaloneArgumentsSpec,
+    StdCallableSpec,
 };

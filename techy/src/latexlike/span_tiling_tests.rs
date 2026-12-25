@@ -22,7 +22,9 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::constructs::{
-    InvalidReferenceReason, InvalidSourceReferenceArgument, NodesParser, ParseContext, StopSpec,
+    InvalidReferenceReason, InvalidSourceReferenceArgument, KeyValsArgumentParser,
+    KeyValsSyntax, KeyValsValueGroup, NodesParser, ParseContext, StopSpec,
+    UnexpectedContentAfterValue,
 };
 use crate::engine::{ParseResult, ParserSession};
 use crate::error::{DiagnosticInfo, ParseError, Recovery};
@@ -30,11 +32,15 @@ use crate::node::{NodeKind, NodeRef};
 use crate::recompose::TreeRecomposer;
 use crate::scopes::Package;
 use crate::source::{MapResolver, Source, TextContent};
+use crate::spec::ArgumentSpec;
 use crate::state::{Lang, ParsingState};
 use crate::token::ScriptedReader;
 
 use super::test_support::RelaxedScriptedLatexlike;
-use super::{check_latexlike_tree_invariants, source_recomposer, CallableType, LatexlikeDriver};
+use super::{
+    check_latexlike_tree_invariants, source_recomposer, standalone_arguments_form, CallableType,
+    GroupType, LatexlikeDriver, MacroSpec,
+};
 
 /// A primary source.
 fn source(content: &str) -> Arc<Source> {
@@ -391,4 +397,61 @@ fn an_input_reference_that_is_not_plain_characters_is_an_invalid_reference_argum
         input.slots().expect("a callable node").is_empty(),
         "no source is attached when the reference cannot be read"
     );
+}
+
+// --- a key-value list across seams ---------------------------------------------------------
+
+/// `\kv` with a mandatory key-value list in braces.
+fn keyvals_package() -> Package<RelaxedScriptedLatexlike> {
+    let syntax = KeyValsSyntax::new(KeyValsValueGroup::Class(GroupType::Content));
+    let list = KeyValsArgumentParser::new(GroupType::Content, syntax)
+        .with_standalone_arguments_form(standalone_arguments_form());
+    let mut package = Package::new("relaxed-scripted-keyvals");
+    package.insert(
+        CallableType::Macro,
+        "kv",
+        Arc::new(MacroSpec::new(alloc::vec![Arc::new(ArgumentSpec::new(list, "list"))])),
+    );
+    package
+}
+
+#[test]
+fn a_keyvals_list_across_seams_is_reemitted_as_stored() {
+    // Seams inside a key, inside a value, and around separators:
+    // `\kv{ ke` + `y` + ` =` + ` a` + ` b ,` + `z` + `={q}` + ` !}`.
+    let a = source(r"\kv{ ke = b ,={q}");
+    let b = source("y a z !}");
+    let state = seed(keyvals_package());
+    let segments = [
+        (&a, 0..7), (&b, 0..1), (&a, 7..9), (&b, 1..3), (&a, 9..13), (&b, 4..5), (&a, 13..17),
+        (&b, 5..8),
+    ];
+    let result = run_script(&state, &segments, Recovery::Tolerant).expect("the parse runs");
+    assert_eq!(reemit(&result), r"\kv{ key = a b ,z={q} !}");
+    assert!(run_script(&state, &segments, Recovery::Strict).is_err());
+
+    let kv = result.tree.root().child(0).expect("the list's callable");
+    let content = kv.argument_content_nodes(0).expect("the argument is provided");
+    let list = content.get(0).expect("the list node");
+    let texts = |node: NodeRef<'_, RelaxedScriptedLatexlike>| -> Vec<Option<String>> {
+        node.children().iter().map(|n| n.chars().map(String::from)).collect()
+    };
+    let chars = |text: &str| Some(String::from(text));
+    // The whitespace cut off the key `key` and off the value `a b` is a node of its own.
+    assert_eq!(texts(list), [chars(" "), None, chars(","), None]);
+    let entry = list.child(1).expect("the first entry");
+    assert_eq!(texts(entry), [None, chars(" "), chars("="), None]);
+    assert_eq!(texts(entry.child(0).expect("the key")), [chars("key")]);
+    let value = entry.child(3).expect("the value");
+    assert_eq!(texts(value), [chars(" "), chars("a b"), chars(" ")]);
+    let value_content = value.argument_content_nodes(0).expect("the value is provided");
+    assert_eq!(value_content.len(), 1);
+    assert_eq!(value_content.get(0).and_then(|node| node.chars()), Some("a b"));
+
+    let entry = list.child(3).expect("the second entry");
+    assert_eq!(texts(entry), [None, chars("="), None, chars(" !")]);
+    assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+    let diagnostic = result.diagnostics.iter().next().expect("the diagnostic");
+    assert!(diagnostic.data().is::<UnexpectedContentAfterValue>());
+    assert_eq!(diagnostic.span().content(), "!");
 }

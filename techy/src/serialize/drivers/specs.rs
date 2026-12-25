@@ -38,7 +38,7 @@ use crate::scopes::{
     DefinitionKey, ErrorCallableSpec, FallbackProvider, IntoSpecsProvider, Package, Scope,
     SpecProvenance, SpecsProvider,
 };
-use crate::spec::{CallableSpec, StdCallableSpec};
+use crate::spec::{CallableSpec, StandaloneArgumentsSpec, StdCallableSpec};
 use crate::state::Lang;
 
 use super::super::engine::{DeserializeContext, SerdeSession, SerializeContext, TableHandle};
@@ -415,6 +415,11 @@ impl<L: Lang> SerializableObject<L> for StdCallableSpec<L> {
         serialize_stamped_spec(self.provenance.as_ref(), "StdCallableSpec", cx)
     }
 }
+
+/// No serialized form: writing the spec is [`SerializeError::Unsupported`].
+// Not `MissingProvenance`: no stamp could be set, since no provider defines this spec. The
+// serialized form through the owner is the open part of [§dd-dr:standalone-arguments].
+impl<L: Lang> SerializableObject<L> for StandaloneArgumentsSpec<L> {}
 
 // --- ErrorCallableSpec: self-contained ---------------------------------------------------
 

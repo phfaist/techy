@@ -15,7 +15,8 @@
 //! An argument is a parser too: [`ArgumentParser`] returns
 //! [`ParsedArgumentNodes`], and the standard argument forms — delimited group,
 //! optional group, chars group, literal marker, verbatim, content up to a terminator
-//! ([`TerminatedArgumentParser`]), embellishments, tack-on fields — are shipped as
+//! ([`TerminatedArgumentParser`]), embellishments, tack-on fields, key-value lists
+//! ([`KeyValsArgumentParser`]) — are shipped as
 //! ordinary parsers you configure with the group types and rules they should use.
 //! Each parser's diagnostic conditions are documented next to the parser that raises
 //! them.
@@ -77,17 +78,19 @@ pub use crate::constructs::{
     ExpressionCallableRequiresContent, ExpressionParser, FromInvocation,
     GroupAfterEffectsFn, GroupArgumentParser, GroupChildState, GroupParser,
     ImplementationError, ImplementationErrorKind, InvalidReferenceReason, InvalidSourceReferenceArgument, Invocation,
-    InvocationChildState,
+    InvocationChildState, KeyNotPlainCharacters, KeyValsArgumentParser, KeyValsSyntax,
+    KeyValsValueArgumentParser, KeyValsValueGroup,
     MalformedEnvironmentTerminator, MarkerArgumentParser, MissingArgumentTerminator,
     MissingEnvironmentTerminator,
     MissingMandatoryArgument, MissingTerminatorFound, NameGroup, NoSourceResolver,
     NodesOutcome, NodesParser,
     OptionalGroupArgumentParser, ParseContext, PlainCharsError, RepeatedTackOnField,
     RootNodesParser,
-    ScopeOpFailed,
+    ScopeOpFailed, SeparatorReadAsSpecials, StandaloneArgumentsForm,
     StdInvocationParser, StopCause, StopSpec, StrayGroupClose, TackOnFieldsArgumentParser,
     TerminatedArgumentParser,
     TokenStopCondition, TokenStopKind, UnclosedGroup, UnclosedGroupFound,
+    UnexpectedContentAfterValue,
     UnresolvableCommand, UnresolvableSourceReference, UnterminatedVerbatim,
     UnusableRecoveryToken, UnusableRecoveryTokenKind, VerbatimArgumentParser,
     VerbatimBodyParser, VerbatimBodyTerminator,

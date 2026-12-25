@@ -28,13 +28,13 @@ use core::fmt;
 
 use crate::constructs::{
     node_text_content, EnvironmentBeginSyntaxData, EnvironmentTerminatorSyntaxData,
-    FromInvocation, Invocation, NameGroup,
+    FromInvocation, Invocation, NameGroup, StandaloneArgumentsForm,
 };
 use crate::source::{Source, SourceSpan, TextContent};
 use crate::state::{InvocationSyntax, Lang};
 use crate::token::{GroupRule, TokenEdge, TokenKind, TokenReader};
 
-use super::lang::{LatexlikeInvocationSyntax, LatexlikeLang};
+use super::lang::{LatexlikeCallableType, LatexlikeInvocationSyntax, LatexlikeLang};
 use super::Latexlike;
 
 /// How one callable invocation was spelled, as recorded while parsing.
@@ -566,6 +566,31 @@ impl<L: Lang> fmt::Debug for StdEnvironmentSyntax<L> {
             .field("begin", &self.begin)
             .field("end", &self.end)
             .finish()
+    }
+}
+
+/// What a latexlike language records on a callable node that stands for arguments without
+/// an invocation, such as the value of an entry in a key-value list: the specials
+/// invocation form.
+///
+/// Pass it to
+/// [`KeyValsArgumentParser::with_standalone_arguments_form`](crate::core::constructs::KeyValsArgumentParser::with_standalone_arguments_form).
+/// Such a node has an empty name, and its spec is a
+/// [`StandaloneArgumentsSpec`](crate::core::specs::StandaloneArgumentsSpec), which is how
+/// it is told apart from the node of a specials trigger. Source recomposition
+/// ([`source_recomposer`](super::source_recomposer)) writes the arguments and nothing else.
+///
+/// ```
+/// use techy::core::constructs::StandaloneArgumentsForm;
+/// use techy::latexlike::{standalone_arguments_form, CallableType, Latexlike};
+///
+/// let form: StandaloneArgumentsForm<Latexlike> = standalone_arguments_form();
+/// assert_eq!(form.callable_type, CallableType::Specials);
+/// ```
+pub fn standalone_arguments_form<LLL: LatexlikeLang>() -> StandaloneArgumentsForm<LLL> {
+    StandaloneArgumentsForm {
+        callable_type: LLL::CallableTypeId::specials_callable(),
+        invocation_syntax: LLL::InvocationSyntax::specials_form(),
     }
 }
 

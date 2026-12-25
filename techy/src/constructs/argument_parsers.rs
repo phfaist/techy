@@ -9,6 +9,7 @@
 //! | [`OptionalGroupArgumentParser`] | a delimited group whose delimiter pair is minted for this argument, typically `[…]` | absent, silently |
 //! | [`MarkerArgumentParser`] | a literal marker, such as the `*` of `\section*` | absent, silently |
 //! | [`ExpressionParser`] | exactly one node: a group, a whole callable invocation, or a single character | reports that an expression was expected |
+//! | [`KeyValsArgumentParser`](super::KeyValsArgumentParser) | a delimited list of keys and values, such as `[width=5cm, draft]` | reports a missing mandatory argument, or absent, silently, if configured as optional |
 //!
 //! No delimiter spelling is built into these parsers: `{…}` and `[…]` are what the
 //! latexlike preset configures them with, and any group class or delimiter pair works
@@ -770,7 +771,7 @@ pub struct GroupArgumentParser<L: Lang> {
 /// The two delimited forms of [`GroupArgumentParser`] (see the type docs). `Rules` holds
 /// one minted rule per acceptable delimiter pair; a single-element list is the
 /// `r<c1><c2>` argument code.
-enum GroupArgumentForm<L: Lang> {
+pub(super) enum GroupArgumentForm<L: Lang> {
     Class(L::GroupTypeId),
     Rules(Vec<Arc<GroupRule<L>>>),
 }
@@ -978,10 +979,10 @@ pub(super) fn staged_child_count<L: Lang>(cx: &ParseContext<'_, '_, L>, id: Buil
 
 /// A successful minted-group probe ([`probe_minted_group`]): the unconsumed opening
 /// token, the rule that matched it, and the state the group's contents parse under.
-struct MintedGroupMatch<L: Lang> {
-    open: Token<L>,
-    rule: Arc<GroupRule<L>>,
-    contents_state: Arc<ParsingState<L>>,
+pub(super) struct MintedGroupMatch<L: Lang> {
+    pub(super) open: Token<L>,
+    pub(super) rule: Arc<GroupRule<L>>,
+    pub(super) contents_state: Arc<ParsingState<L>>,
 }
 
 /// The shared minted-delimiter probe of the rule-form argument parsers
@@ -997,7 +998,7 @@ struct MintedGroupMatch<L: Lang> {
 /// probe state already *is* that state — one derivation, the single-rule
 /// behavior unchanged. The `LangHasGroups` bound makes the minted-temporaries delta
 /// writable as a plain literal.
-fn probe_minted_group<'s, L: LangHasGroups>(
+pub(super) fn probe_minted_group<'s, L: LangHasGroups>(
     cx: &mut ParseContext<'_, 's, L>,
     rules: &[Arc<GroupRule<L>>],
 ) -> ConstructParserResult<L, Option<MintedGroupMatch<L>>> {
@@ -1415,8 +1416,8 @@ impl fmt::Debug for MarkerArgumentParser {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        ChildStateSpec, ConstructParser, NodesParser, StopCause, StopSpec, UnclosedGroup,
-        UnclosedGroupFound,
+        ChildStateSpec, ConstructParser, ImplementationError, NodesParser, StopCause, StopSpec,
+        UnclosedGroup, UnclosedGroupFound,
     };
     use super::*;
     use crate::source::Span;
@@ -1425,7 +1426,7 @@ mod tests {
     use crate::scopes::{CallableQuery, CallableSyntax, Package, ScopeStack};
     use crate::node::NodeRef;
     use crate::source::Source;
-    use crate::spec::{CallableSpec, FrameRole, StdCallableSpec};
+    use crate::spec::{CallableSpec, FrameRole, StandaloneArgumentsSpec, StdCallableSpec};
     use crate::state::{ParsingState, StateData};
     use crate::token::{
         CommandRule, CommandRules, CommentRule, CommentRules, ForbiddenCharsRules, GroupRules,
@@ -2811,6 +2812,152 @@ mod tests {
         assert_eq!(content[0].chars(), Some("\\def "));
         assert!(root_child(&parsed, 1).is_comment());
         assert!(parsed.result.diagnostics.is_empty());
+    }
+
+    // --- the arguments owner ([§dd-dr:standalone-arguments]) ------------------------------
+
+    /// The owners that the [`OwnerProbe`]s of one test saw, in the order of the reads.
+    type SeenOwners = Arc<std::sync::Mutex<Vec<Option<Arc<dyn CallableSpec<ArgLang>>>>>>;
+
+    /// Reads a brace-group argument and records [`ParseContext::arguments_owner`] before
+    /// and after it.
+    #[derive(Debug)]
+    struct OwnerProbe {
+        seen: SeenOwners,
+        inner: GroupArgumentParser<ArgLang>,
+    }
+
+    impl ArgumentParser<ArgLang> for OwnerProbe {
+        fn parse_argument(
+            &self,
+            cx: &mut ParseContext<'_, '_, ArgLang>,
+            spec: &ArgumentSpec<ArgLang>,
+        ) -> ConstructParserResult<ArgLang, Option<ParsedArgumentNodes<ArgLang>>> {
+            self.seen.lock().unwrap().push(cx.arguments_owner());
+            let parsed = self.inner.parse_argument(cx, spec)?;
+            self.seen.lock().unwrap().push(cx.arguments_owner());
+            Ok(parsed)
+        }
+    }
+
+    /// A callable with `count` arguments read by an [`OwnerProbe`].
+    fn probed_spec(count: usize, seen: &SeenOwners) -> Arc<dyn CallableSpec<ArgLang>> {
+        Arc::new(StdCallableSpec::new((0..count).map(|_| {
+            ArgumentSpec::new_unnamed(OwnerProbe {
+                seen: Arc::clone(seen),
+                inner: GroupArgumentParser::new(GT_BRACE),
+            })
+        })))
+    }
+
+    /// Asserts that the recorded owners are exactly `expected`, by `Arc` identity.
+    fn assert_seen(seen: &SeenOwners, expected: &[&Arc<dyn CallableSpec<ArgLang>>]) {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), expected.len());
+        for (i, (owner, expected)) in seen.iter().zip(expected).enumerate() {
+            let owner = owner.as_ref().expect("an argument has an owner");
+            assert!(Arc::ptr_eq(owner, expected), "read #{i}");
+        }
+    }
+
+    #[test]
+    fn the_arguments_owner_is_the_innermost_callable_being_parsed() {
+        let seen = SeenOwners::default();
+        let outer = probed_spec(2, &seen);
+        let inner = probed_spec(1, &seen);
+        let st = state_with_specs(&[("outer", Arc::clone(&outer)), ("inner", Arc::clone(&inner))]);
+        parse_std(r"\outer{a\inner{b}c}{d} \inner{e}", &st, Recovery::Strict);
+
+        assert_seen(
+            &seen,
+            &[
+                // The first argument of `\outer`, around the argument of `\inner`.
+                &outer, &inner, &inner, &outer,
+                // Its second argument.
+                &outer, &outer,
+                // The sibling `\inner`.
+                &inner, &inner,
+            ],
+        );
+    }
+
+    #[test]
+    fn a_parse_leaves_no_arguments_owner_behind() {
+        // `\outer{\inner}`: the argument of `\inner` is missing, two owners deep. A
+        // tolerant parse goes on to the end of the input, a strict one aborts there.
+        for (recovery, aborts) in [(Recovery::Tolerant, false), (Recovery::Strict, true)] {
+            let seen = SeenOwners::default();
+            let outer = probed_spec(1, &seen);
+            let inner = probed_spec(1, &seen);
+            let st =
+                state_with_specs(&[("outer", Arc::clone(&outer)), ("inner", Arc::clone(&inner))]);
+            let source: Arc<Source> = Arc::new(Source::new(r"\outer{\inner}"));
+            let mut reader = StdTokenReader::new(&source);
+            let mut session = ParserSession::new();
+            let driver = ArgDriver { recovery };
+            let mut cx = ParseContext::new(&mut reader, st, &mut session, &driver);
+
+            assert!(cx.arguments_owner().is_none(), "no argument is being parsed yet");
+            let result = NodesParser::new(StopSpec::none()).parse(&mut cx);
+            assert_eq!(result.is_err(), aborts);
+            assert!(cx.arguments_owner().is_none());
+            assert!(session.arguments_owner().is_none());
+
+            if aborts {
+                // Neither probe returned to its second read.
+                assert_seen(&seen, &[&outer, &inner]);
+            } else {
+                assert_seen(&seen, &[&outer, &inner, &inner, &outer]);
+            }
+        }
+    }
+
+    #[test]
+    fn with_arguments_owner_scopes_the_owner_to_the_closure() {
+        let source: Arc<Source> = Arc::new(Source::new(""));
+        let mut reader = StdTokenReader::new(&source);
+        let mut session = ParserSession::new();
+        let driver = ArgDriver { recovery: Recovery::Strict };
+        let mut cx = ParseContext::new(&mut reader, state_with(&[]), &mut session, &driver);
+        let outer: Arc<dyn CallableSpec<ArgLang>> = Arc::new(StdCallableSpec::default());
+        let inner: Arc<dyn CallableSpec<ArgLang>> = Arc::new(StdCallableSpec::default());
+
+        let is_owner = |cx: &ParseContext<'_, '_, ArgLang>, expected| {
+            cx.arguments_owner().is_some_and(|owner| Arc::ptr_eq(&owner, expected))
+        };
+        let result: Result<(), ParseError> = cx.with_arguments_owner(&outer, |cx| {
+            assert!(is_owner(cx, &outer));
+            let result: Result<(), ParseError> = cx.with_arguments_owner(&inner, |cx| {
+                assert!(is_owner(cx, &inner));
+                Err(cx.implementation_error("test", cx.here()))
+            });
+            assert!(is_owner(cx, &outer), "restored on the `Err` path");
+            result
+        });
+        assert!(result.is_err());
+        assert!(cx.arguments_owner().is_none());
+    }
+
+    #[test]
+    fn invoking_a_standalone_arguments_spec_is_an_implementation_error() {
+        // Registered under a name, against its documentation: the parse aborts, also
+        // under tolerant recovery.
+        let misplaced: Arc<dyn CallableSpec<ArgLang>> =
+            Arc::new(StandaloneArgumentsSpec::new(None, [optional_arg()]));
+        let st = state_with_specs(&[("misplaced", misplaced)]);
+        let source: Arc<Source> = Arc::new(Source::new(r"a \misplaced b"));
+        let mut reader = StdTokenReader::new(&source);
+        let error = try_run(&source, &mut reader, &st, Recovery::Tolerant).unwrap_err();
+
+        let condition = error.data().downcast_ref::<ImplementationError>().unwrap();
+        assert_eq!(condition.kind, ImplementationErrorKind::MisconfiguredParser);
+        assert!(condition.detail.contains("misplaced"), "{condition}");
+        // The error is at the trigger, as is the invocation's frame.
+        assert_eq!(error.span().range(), 2..13);
+        assert!(error.span().same_source(&SourceSpan::entire(&source)));
+        assert_eq!(error.frames().len(), 1);
+        assert_eq!(error.frames()[0].span().range(), 2..13);
+        assert!(error.frames()[0].span().same_source(&SourceSpan::entire(&source)));
     }
 
     // --- the requires_content() guard semantics (slots session, July 2026) --------------

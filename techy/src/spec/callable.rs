@@ -1,5 +1,6 @@
 //! [`CallableSpec`]: the behavior of anything invocable from the token stream; plus the
-//! standard declarative implementation [`StdCallableSpec`].
+//! standard declarative implementation [`StdCallableSpec`], and
+//! [`StandaloneArgumentsSpec`], the spec of arguments recorded on their own.
 //!
 //! The invocation-form identifier is [`Lang::CallableTypeId`] — a closed per-language
 //! type.
@@ -12,14 +13,18 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt;
 
-use crate::constructs::{ConstructParser, FromInvocation, Invocation, StdInvocationParser};
+use crate::constructs::{
+    ConstructParser, ConstructParserResult, FromInvocation, ImplementationErrorKind, Invocation,
+    ParseContext, StdInvocationParser,
+};
+use crate::error::ParseError;
 use crate::node::BuildId;
 use crate::serialize::{
     DeserializeContext, DeserializeError, SerialValue, SerializableLang, SerializableObject,
     SerializeContext, SerializeError,
 };
 use crate::scopes::SpecProvenance;
-use crate::state::Lang;
+use crate::state::{Lang, ParsingStateDelta};
 
 use super::structure::ArgumentSpec;
 
@@ -485,5 +490,166 @@ impl<L: Lang> fmt::Debug for StdCallableSpec<L> {
             .field("arguments", &self.arguments)
             .field("provenance", &self.provenance)
             .finish()
+    }
+}
+
+/// The spec of a node that records arguments **on their own**, with no command or
+/// specials in front of them.
+///
+/// Some syntax has the shape of a callable's arguments without a callable: the value of
+/// a key in a key-value list, for instance, is read by an argument parser of its own.
+/// The parser that reads such syntax records it as a
+/// [`Callable`](crate::core::node::NodeKind::Callable) node with an empty name whose
+/// children are the nodes of its arguments, so that the arguments keep everything an
+/// argument of a command has: the argument spec, the nodes, the designated content, the
+/// ext. A `StandaloneArgumentsSpec` is the spec of that node. A program that walks the
+/// tree recognizes the node by the type of its spec, with a downcast (see
+/// [`CallableSpec`]).
+///
+/// The spec is created by the parser that stages the node. It holds two things:
+///
+/// - **The argument specs**, returned by [`arguments`](CallableSpec::arguments). The
+///   parsed argument at position `i` of the node is the one that the argument spec at
+///   position `i` declares.
+/// - **The owner** ([`owner`](StandaloneArgumentsSpec::owner)): the callable spec whose
+///   arguments were being parsed when the node was recorded, as
+///   [`ParseContext::arguments_owner`](crate::core::constructs::ParseContext::arguments_owner)
+///   returned it, or `None` when it returned none.
+///
+/// ```
+/// use std::sync::Arc;
+/// use techy::core::constructs::MarkerArgumentParser;
+/// use techy::core::specs::{
+///     ArgumentSpec, CallableSpec, StandaloneArgumentsSpec, StdCallableSpec,
+/// };
+/// use techy::latexlike::Latexlike;
+///
+/// // In a construct parser the owner is `cx.arguments_owner()`.
+/// let owner: Arc<dyn CallableSpec<Latexlike>> = Arc::new(StdCallableSpec::default());
+/// let value = Arc::new(ArgumentSpec::new(MarkerArgumentParser::new("*"), "value"));
+///
+/// let spec = StandaloneArgumentsSpec::new(Some(Arc::clone(&owner)), [Arc::clone(&value)]);
+/// assert!(Arc::ptr_eq(&spec.arguments()[0], &value));
+/// assert!(Arc::ptr_eq(spec.owner().unwrap(), &owner));
+/// ```
+///
+/// **It cannot be invoked.** No name in the document stands for this spec, so do not
+/// store it in a [`Package`](crate::core::specs::Package) or another provider. If a name
+/// does resolve to it, the parse stops with an
+/// [`ImplementationError`](crate::core::constructs::ImplementationError) under every
+/// recovery policy.
+///
+/// **Serialization.** The type does not support serialization: writing it, or a tree with
+/// a node that has it, reports
+/// [`SerializeError::Unsupported`](crate::serialize::SerializeError::Unsupported).
+pub struct StandaloneArgumentsSpec<L: Lang> {
+    owner: Option<Arc<dyn CallableSpec<L>>>,
+    arguments: Vec<Arc<ArgumentSpec<L>>>,
+}
+
+impl<L: Lang> StandaloneArgumentsSpec<L> {
+    /// A spec with the given owner and argument specs, the latter in the order of the
+    /// node's parsed arguments.
+    ///
+    /// The argument specs pass as `Arc`s, and the spec keeps these very `Arc`s: the
+    /// [`ParsedArgument`](crate::core::node::ParsedArgument) records of the node hold
+    /// clones of them.
+    pub fn new(
+        owner: Option<Arc<dyn CallableSpec<L>>>,
+        arguments: impl IntoIterator<Item = Arc<ArgumentSpec<L>>>,
+    ) -> StandaloneArgumentsSpec<L> {
+        StandaloneArgumentsSpec { owner, arguments: arguments.into_iter().collect() }
+    }
+
+    /// The callable spec whose arguments were being parsed when the node was recorded,
+    /// or `None` when the arguments were recorded outside any argument.
+    pub fn owner(&self) -> Option<&Arc<dyn CallableSpec<L>>> {
+        self.owner.as_ref()
+    }
+}
+
+impl<L: Lang> CallableSpec<L> for StandaloneArgumentsSpec<L> {
+    fn arguments(&self) -> &[Arc<ArgumentSpec<L>>] {
+        &self.arguments
+    }
+
+    /// Returns a parser that always fails with an
+    /// [`ImplementationError`](crate::core::constructs::ImplementationError) at the
+    /// invocation: no invocation stands for this spec, so a name that resolves to it is a
+    /// fault of the program that stored it under that name.
+    #[allow(clippy::type_complexity)]
+    fn make_invocation_parser<'a>(
+        &'a self,
+        invocation: Invocation<'a, L>,
+    ) -> Result<
+        Box<dyn ConstructParser<L, Output = BuildId> + 'a>,
+        ParseError<L::SourceOrigin>,
+    >
+    where
+        L::InvocationSyntax: FromInvocation<L>,
+    {
+        Ok(Box::new(MisplacedInvocationParser { invocation }))
+    }
+}
+
+/// The invocation parser of [`StandaloneArgumentsSpec`]: reports the misplaced spec, under
+/// every recovery policy.
+struct MisplacedInvocationParser<'a, L: Lang> {
+    invocation: Invocation<'a, L>,
+}
+
+impl<L: Lang> ConstructParser<L> for MisplacedInvocationParser<'_, L> {
+    type Output = BuildId;
+
+    fn parse(
+        &mut self,
+        cx: &mut ParseContext<'_, '_, L>,
+    ) -> ConstructParserResult<L, (BuildId, Option<Box<ParsingStateDelta<L>>>)> {
+        Err(cx.implementation_error_with_kind(
+            ImplementationErrorKind::MisconfiguredParser,
+            format!(
+                "Misconfigured spec ‘StandaloneArgumentsSpec’: it cannot be invoked, but \
+                 the name ‘{}’ resolves to it; do not store it in a provider",
+                self.invocation.name
+            ),
+            cx.tokens.source_span_of(self.invocation.token),
+        ))
+    }
+}
+
+// The `SerializableObject` impl lives in `crate::serialize::drivers::specs`, with the
+// other core spec types'.
+
+// Manual impls, as for `StdCallableSpec`.
+
+impl<L: Lang> Clone for StandaloneArgumentsSpec<L> {
+    fn clone(&self) -> Self {
+        StandaloneArgumentsSpec { owner: self.owner.clone(), arguments: self.arguments.clone() }
+    }
+}
+
+impl<L: Lang> fmt::Debug for StandaloneArgumentsSpec<L> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StandaloneArgumentsSpec")
+            .field("owner", &self.owner.as_deref().map(OwnerSummary))
+            .field("arguments", &self.arguments)
+            .finish()
+    }
+}
+
+/// The `Debug` form of a [`StandaloneArgumentsSpec`]'s owner: where the owner is defined
+/// and the names of its arguments. The owner's own `Debug` is not used: it dumps every
+/// argument parser of the callable, and an owner type that refers back to the standalone
+/// spec would never finish.
+struct OwnerSummary<'a, L: Lang>(&'a dyn CallableSpec<L>);
+
+impl<L: Lang> fmt::Debug for OwnerSummary<'_, L> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let argument_names: Vec<Option<&str>> =
+            self.0.arguments().iter().map(|argument| argument.name.as_deref()).collect();
+        f.debug_struct("CallableSpec")
+            .field("provenance", &self.0.provenance())
+            .field("argument_names", &argument_names)
+            .finish_non_exhaustive()
     }
 }

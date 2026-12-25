@@ -43,6 +43,9 @@ use super::{
 /// traceback is snapshotted: a spec does not know the name it was registered under,
 /// so the spelling has to come from the caller. An environment composition passes the
 /// span of its *environment* name, so its frames quote `align`, not `\begin`.
+///
+/// While an argument is parsed, `callable_spec` is the parse's
+/// [`arguments_owner`](ParseContext::arguments_owner).
 pub fn parse_declared_arguments<L: Lang>(
     cx: &mut ParseContext<'_, '_, L>,
     callable_spec: &Arc<dyn CallableSpec<L>>,
@@ -67,7 +70,9 @@ pub fn parse_declared_arguments<L: Lang>(
         };
         let result = cx.with_frame(frame, |cx| {
             cx.with_parsing_state(argument_state, |cx| {
-                argument_spec.parser.parse_argument(cx, argument_spec)
+                cx.with_arguments_owner(callable_spec, |cx| {
+                    argument_spec.parser.parse_argument(cx, argument_spec)
+                })
             })
         });
         match result? {

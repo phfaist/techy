@@ -30,7 +30,7 @@ use crate::serialize::{
     StandardTableReading, TreeSerialization,
 };
 use crate::source::MapResolver;
-use crate::spec::{CallableSpec, StdCallableSpec};
+use crate::spec::{CallableSpec, StandaloneArgumentsSpec, StdCallableSpec};
 use crate::state::{ParsingState, ParsingStateDelta};
 
 use super::minidefs::minilatex_package;
@@ -476,6 +476,21 @@ fn an_unstamped_spec_of_an_identity_only_type_is_a_write_error() {
     for (spec, name) in unstamped.iter().zip(expected) {
         let error = session.intern_spec(spec).unwrap_err();
         assert!(matches!(innermost_write(&error), SerializeError::MissingProvenance { spec } if *spec == name), "{error}");
+    }
+}
+
+#[test]
+fn a_standalone_arguments_spec_is_a_write_error() {
+    // With or without an owner, also when the owner itself can be written.
+    let oracle = oracle_package();
+    let owner = Arc::clone(oracle.get(CallableType::Macro, "emph").unwrap());
+    let argument = Arc::clone(&owner.arguments()[0]);
+    for owner in [Some(owner), None] {
+        let spec: Arc<dyn CallableSpec<Latexlike>> =
+            Arc::new(StandaloneArgumentsSpec::new(owner, [Arc::clone(&argument)]));
+        let mut session = SerdeSession::<Latexlike>::new();
+        let error = session.intern_spec(&spec).unwrap_err();
+        assert!(matches!(innermost_write(&error), SerializeError::Unsupported), "{error}");
     }
 }
 

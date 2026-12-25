@@ -270,6 +270,14 @@ pub struct ParserSession<L: Lang> {
     /// and it is dropped with the session: no ancestry data survives into parsed
     /// material. Private: the push/pop balance is an invariant.
     state_stack: ParsingStateStack<L>,
+    /// The live stack of **arguments owners**, outermost first: the callable specs
+    /// whose arguments are being parsed — maintained exclusively by
+    /// [`ParseContext::with_arguments_owner`](crate::core::constructs::ParseContext::with_arguments_owner)
+    /// (closure-scoped push/pop) and read through
+    /// [`ParseContext::arguments_owner`](crate::core::constructs::ParseContext::arguments_owner).
+    /// Private: the push/pop balance is an invariant.
+    // Why a parser needs to know the owner: [§dd-dr:standalone-arguments].
+    arguments_owners: Vec<Arc<dyn CallableSpec<L>>>,
     /// The per-parse [`StdDescentGuard`] instance, consulted by
     /// [`ParseContext::parse_construct`](crate::core::constructs::ParseContext::parse_construct)
     /// before every descent. [`ParseSetup::parse`] installs it eagerly at
@@ -295,6 +303,7 @@ impl<L: Lang> ParserSession<L> {
             group_interior_memo: GroupInteriorMemo::new(),
             frames: Vec::new(),
             state_stack: ParsingStateStack::new(),
+            arguments_owners: Vec::new(),
             descent_guard: None,
         }
     }
@@ -352,6 +361,24 @@ impl<L: Lang> ParserSession<L> {
     /// The live enclosing-state stack (innermost-first; see [`ParsingStateStack`]).
     pub(crate) fn state_stack(&self) -> &ParsingStateStack<L> {
         &self.state_stack
+    }
+
+    /// Push the callable spec whose arguments are about to be parsed — called only by
+    /// [`ParseContext::with_arguments_owner`](crate::core::constructs::ParseContext::with_arguments_owner),
+    /// whose closure scoping guarantees the matching pop.
+    pub(crate) fn push_arguments_owner(&mut self, owner: Arc<dyn CallableSpec<L>>) {
+        self.arguments_owners.push(owner);
+    }
+
+    /// Pop the innermost arguments owner (`with_arguments_owner`'s epilogue).
+    pub(crate) fn pop_arguments_owner(&mut self) {
+        let popped = self.arguments_owners.pop();
+        debug_assert!(popped.is_some(), "with_arguments_owner pops exactly what it pushed");
+    }
+
+    /// The innermost arguments owner, if any argument is being parsed.
+    pub(crate) fn arguments_owner(&self) -> Option<&Arc<dyn CallableSpec<L>>> {
+        self.arguments_owners.last()
     }
 
     /// Push a live traceback frame — called only by
@@ -645,6 +672,7 @@ impl<L: Lang> fmt::Debug for ParserSession<L> {
             .field("group_interior_memo", &self.group_interior_memo.len())
             .field("frames", &self.frames.len())
             .field("state_stack", &self.state_stack.len())
+            .field("arguments_owners", &self.arguments_owners.len())
             .field("descent_guard_installed", &self.descent_guard.is_some())
             .finish()
     }
