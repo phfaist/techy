@@ -1517,12 +1517,20 @@ impl<L: Lang, A> fmt::Debug for KeyValsArgument<'_, L, A> {
 /// Reads argument `index` of the callable `node`, an argument parsed by
 /// [`KeyValsArgumentParser`](crate::core::constructs::KeyValsArgumentParser).
 ///
-/// Returns `None` if the argument is absent. The result is a view: it holds the nodes of
-/// the tree of `node`, and nothing is copied.
+/// The result is a view: it holds the nodes of the tree of `node`, and nothing is copied. It
+/// is `None` if no key-value argument was written, which is the case
+///
+/// - if the argument is absent, or
+/// - if the argument is provided, but its content is empty and not inside a group. A
+///   `KeyValsArgumentParser` always requires delimiters, so there is no list and no plain
+///   value here.
 ///
 /// The value of an entry is an argument, too. If its parser is a `KeyValsArgumentParser`,
 /// this function reads it in the same way, from the node of the value; see
-/// [`ParsedKeyValValue`].
+/// [`ParsedKeyValValue`]. The second case above is that of a value whose parser found
+/// nothing. If the value of `style` is an optional list, then `[style=]` has a provided value
+/// with empty content, and the result for this value is `None`. For `[style={}]`, it is a list
+/// without entries.
 ///
 /// ```
 /// use std::sync::Arc;
@@ -1587,6 +1595,10 @@ impl<L: Lang, A> fmt::Debug for KeyValsArgument<'_, L, A> {
 /// - The group of a **list** has no class. The list is then read by [`parsed_keyvals`].
 /// - The group of a **plain value** has a class.
 ///
+/// The group of a list is always read as a whole: if the content of the argument is only a
+/// part of its children, as another argument parser or a [`transform`](crate::transform) pass
+/// can record it, the result still has all entries of the group.
+///
 /// # Arguments of other parsers
 ///
 /// Use this function only for an argument that a `KeyValsArgumentParser` read. The tree does
@@ -1597,21 +1609,20 @@ impl<L: Lang, A> fmt::Debug for KeyValsArgument<'_, L, A> {
 /// a plain value even if it contains separators: this function does not split content. See
 /// [`parse_keyval`] for that.
 ///
-/// An argument whose content is not inside a group is an error: a single token, as in
+/// An argument with content that is not inside a group is an error: a single token, as in
 /// `\frac 1 2`, or a group that is itself the content, as
 /// [`ExpressionParser`](crate::core::constructs::ExpressionParser) records it. A value of a
-/// key-value list that the default value parser reads without delimiters is an example, too,
-/// and so is a value whose parser reported the argument as absent, because its content is
-/// empty and in no group.
+/// key-value list that the default value parser reads without delimiters, as in `[key=x]`, is
+/// an example, too. If that value is empty, as in `[key=]`, the result is `None`.
 ///
 /// # Errors
 ///
 /// [`ExtractError::NotACallable`] and [`ExtractError::ArgumentIndexOutOfRange`] if there
 /// is no such argument.
 ///
-/// [`ExtractError::UnexpectedContent`] if the content is not the children of a group. The
-/// error names the first content node, or `node` if the content is empty. If the content is a
-/// list, also every error of [`parsed_keyvals`].
+/// [`ExtractError::UnexpectedContent`] if there is content and it is not inside a group. The
+/// error names the first content node. If the content is a list, also every error of
+/// [`parsed_keyvals`].
 pub fn keyvals_argument<'t, L: Lang, A>(
     node: NodeRef<'t, L, A>,
     index: usize,
@@ -1631,9 +1642,10 @@ pub fn keyvals_argument<'t, L: Lang, A>(
             Ok(Some(KeyValsArgument::Plain(content)))
         }
         Some(list) => Ok(Some(KeyValsArgument::List(parsed_keyvals(list)?))),
-        None => {
-            Err(ExtractError::UnexpectedContent { node: content.first().unwrap_or(node).id() })
-        }
+        None => match content.first() {
+            Some(first) => Err(ExtractError::UnexpectedContent { node: first.id() }),
+            None => Ok(None),
+        },
     }
 }
 
@@ -1927,12 +1939,19 @@ impl<L: Lang, A> fmt::Debug for ParsedKeyValEntry<'_, L, A> {
 /// The value of a [`ParsedKeyValEntry`]: an argument that the value parser of the key
 /// read, with everything that a parsed argument records.
 ///
+/// An entry has a value exactly if a key-value separator follows its key
+/// ([`ParsedKeyValEntry::value`]). In a parsed tree, the node of a value always records its
+/// argument as provided: if the parser of the value found nothing, the content is empty.
+/// Only a tree that was built or changed afterwards can record the argument as absent, and
+/// [`nodes`](Self::nodes), [`content`](Self::content) and [`ext`](Self::ext) return `None`
+/// then.
+///
 /// If the parser of the value is itself a
 /// [`KeyValsArgumentParser`](crate::core::constructs::KeyValsArgumentParser), pass
 /// [`node`](Self::node) to [`keyvals_argument`], with the index `0`. The result is a list, or a
 /// plain value if that parser accepts the plain form. If that parser found no argument, for
 /// instance after `style=` with nothing behind it, the content of the value is empty, and
-/// `keyvals_argument` returns [`ExtractError::UnexpectedContent`] with the node of the value.
+/// `keyvals_argument` returns `None`.
 ///
 /// ```
 /// # use std::sync::Arc;
@@ -1998,30 +2017,22 @@ impl<'t, L: Lang, A> ParsedKeyValValue<'t, L, A> {
         &self.argument.spec
     }
 
-    /// Returns whether the node of the value records a provided argument.
-    ///
-    /// This is the case for every value that a
-    /// [`KeyValsArgumentParser`](crate::core::constructs::KeyValsArgumentParser) recorded. If
-    /// the parser of the value found nothing, the value is provided and its content is empty.
-    /// Only a tree that was built or changed afterwards can hold an absent argument here.
-    pub fn is_provided(&self) -> bool {
-        self.argument.is_provided()
-    }
-
     /// Returns all nodes of the value: the key-value separator, delimiters, and the
-    /// whitespace and comments around them, included. `None` if the value is not provided.
+    /// whitespace and comments around them, included. `None` only if the node records its
+    /// argument as absent (see the type documentation).
     pub fn nodes(&self) -> Option<NodeSlice<'t, L, A>> {
         self.node.argument_nodes(0)
     }
 
     /// Returns the content nodes that the value parser designated, for instance the
-    /// children of the group for `key={a, b}`. `None` if the value is not provided.
+    /// children of the group for `key={a, b}`. `None` only if the node records its argument
+    /// as absent (see the type documentation).
     pub fn content(&self) -> Option<NodeSlice<'t, L, A>> {
         self.node.argument_content_nodes(0)
     }
 
-    /// Returns the extension data of the argument
-    /// ([`ParsedArgument::ext`]). `None` if the value is not provided.
+    /// Returns the extension data of the argument ([`ParsedArgument::ext`]). `None` only if
+    /// the node records its argument as absent (see the type documentation).
     pub fn ext(&self) -> Option<&'t ArgumentExt<L>> {
         self.argument.ext.as_ref()
     }
@@ -2948,7 +2959,6 @@ mod tests {
         // An empty value, and one that its parser reported absent.
         for (i, name) in [(1, None), (2, Some("star"))] {
             let value = list.entry(i).unwrap().value().unwrap();
-            assert!(value.is_provided());
             assert_eq!(value.nodes().unwrap().source_text(), Some("="));
             assert!(value.content().unwrap().is_empty());
             assert!(value.ext().is_some());
@@ -2994,11 +3004,8 @@ mod tests {
                 Ok(Some(KeyValsArgument::Plain(content))) => {
                     format!("plain {:?}", content.source_text().unwrap_or_default())
                 }
-                Ok(None) => String::from("absent"),
-                Err(error) => {
-                    assert_eq!(error, unexpected(value.node()));
-                    String::from("no key-value argument")
-                }
+                Ok(None) => String::from("none"),
+                Err(error) => panic!("{input}: {error}"),
             }
         };
         assert_eq!(read("o=[a=1, b]"), r#"list ["a=1", "b"]"#);
@@ -3006,8 +3013,66 @@ mod tests {
         assert_eq!(read("o=[My tag]"), r#"plain "My tag""#);
         assert_eq!(read("o=[{x}]"), r#"plain "{x}""#);
         assert_eq!(read("o=[]"), "plain \"\"");
-        // The parser found nothing: the value is provided, and its content is in no group.
-        assert_eq!(read("o="), "no key-value argument");
+        // The parser found nothing: no key-value argument was written.
+        assert_eq!(read("o="), "none");
+    }
+
+    /// The value is provided, and its content is empty and in no group.
+    #[test]
+    fn a_nested_list_that_was_not_written() {
+        // `style` takes an optional list, `see` a mandatory one.
+        let parser = || {
+            let syntax = KeyValsSyntax::new(KeyValsValueGroup::Class(GroupType::Content));
+            let style = KeyValsArgumentParser::new(GroupType::Content, syntax)
+                .optional()
+                .with_standalone_arguments_form(standalone_arguments_form());
+            keyvals_parser().with_key("style", Arc::new(ArgumentSpec::new(style, "style")))
+        };
+        for (key, recovery, input) in [
+            ("style", Recovery::Strict, r"\kv[style=]"),
+            ("style", Recovery::Strict, "\\kv[a, style = %c\n , b]"),
+            ("see", Recovery::Tolerant, r"\kv[see=]"),
+            ("see", Recovery::Tolerant, r"\kv[see= , b]"),
+        ] {
+            let tree = parse_kv(parser(), recovery, input);
+            let value = list_of(&tree).get(key).unwrap().value().unwrap();
+            assert!(value.content().unwrap().is_empty());
+            assert!(matches!(keyvals_argument(value.node(), 0), Ok(None)), "{input}");
+        }
+        for (key, value, expected) in [
+            ("style", "{}", vec![]),
+            ("style", "{a=1}", vec!["a=1"]),
+            ("see", "{}", vec![]),
+            ("see", "{a=1}", vec!["a=1"]),
+        ] {
+            let tree = parse_kv(parser(), Recovery::Strict, &format!(r"\kv[{key}={value}]"));
+            let value = list_of(&tree).get(key).unwrap().value().unwrap();
+            let Ok(Some(KeyValsArgument::List(list))) = keyvals_argument(value.node(), 0) else {
+                panic!("expected a list")
+            };
+            assert_eq!(summary(list), expected);
+        }
+        // Without the separator, there is no value at all.
+        let tree = parse_kv(parser(), Recovery::Strict, r"\kv[style, toc=true]");
+        assert!(list_of(&tree).get("style").unwrap().value().is_none());
+    }
+
+    #[test]
+    fn keyvals_argument_on_a_value_of_the_default_parser() {
+        let tree = kv("[none=, blank= , key= x\\n, group={x}]");
+        let list = list_of(&tree);
+        let value = |key: &str| list.get(key).unwrap().value().unwrap();
+        for key in ["none", "blank"] {
+            assert!(value(key).content().is_some());
+            assert!(matches!(keyvals_argument(value(key).node(), 0), Ok(None)), "{key}");
+        }
+        let first = value("key").content().unwrap().first().unwrap();
+        assert_eq!(first.chars(), Some("x"));
+        assert_eq!(keyvals_argument(value("key").node(), 0).unwrap_err(), unexpected(first));
+        assert!(matches!(
+            keyvals_argument(value("group").node(), 0),
+            Ok(Some(KeyValsArgument::Plain(content))) if content.source_text() == Some("x")
+        ));
     }
 
     #[test]
@@ -3341,8 +3406,8 @@ mod tests {
                 Err(ExtractError::UnexpectedContent { node: at }) if parent.is_group() => {
                     assert_eq!(oracle(parent), Err(at));
                 }
-                Err(error) => assert_eq!(error, unexpected(content.first().unwrap_or(node))),
-                Ok(None) => panic!("the argument is provided"),
+                Err(error) => assert_eq!(error, unexpected(content.first().unwrap())),
+                Ok(None) => assert!(content.is_empty() && !parent.is_group()),
             }
         }
         counts
@@ -3624,8 +3689,38 @@ mod tests {
                 _ => Restage::Descend(()),
             });
             let call = output.root().child(0).unwrap();
-            let expected = call.child(0).unwrap_or(call);
-            assert_eq!(keyvals_argument(call, 0).unwrap_err(), unexpected(expected));
+            assert!(call.arguments().unwrap().get(0).unwrap().is_provided());
+            match call.child(0) {
+                Some(first) => {
+                    assert_eq!(keyvals_argument(call, 0).unwrap_err(), unexpected(first));
+                }
+                None => assert!(matches!(keyvals_argument(call, 0), Ok(None))),
+            }
+        }
+    }
+
+    /// The group that holds the content decides, and the whole group is read.
+    #[test]
+    fn a_part_of_the_children_of_a_list_as_the_content() {
+        let parsed = kv("[a=1, b, c=2]");
+        for range in [0..3, 1..2, 2..3, 1..1] {
+            let output = restaged(&parsed, |node, cx| match node.name() {
+                Some("kv") => {
+                    let list = node.child(0).unwrap();
+                    let list = copy_subtree_into(cx.builder(), list, &mut |_| ()).unwrap();
+                    let spec = node.arguments().unwrap().get(0).unwrap().spec.clone();
+                    let content = ContentNodes::InChildrenOf(list, range.clone());
+                    let argument = RestagedArgument::provided(spec, vec![list], content, ());
+                    let call = cx
+                        .restage_invocation::<Never>(node, vec![argument], vec![], ())
+                        .unwrap();
+                    Restage::Emit(vec![call])
+                }
+                _ => Restage::Descend(()),
+            });
+            let call = output.root().child(0).unwrap();
+            assert_eq!(call.argument_content_nodes(0).unwrap().len(), range.len());
+            assert_eq!(summary(list_of(&output)), ["a=1", "b", "c=2"]);
         }
     }
 }

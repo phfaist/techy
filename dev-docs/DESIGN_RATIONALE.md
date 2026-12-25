@@ -6576,13 +6576,13 @@ class of the list's group tells the two forms apart.
   that holds the content: with a class, a plain value; without one, a list, read by
   `parsed_keyvals`. Content in no group is `UnexpectedContent`: no form of a key-value
   argument records it, and calling it a plain value would hide that another parser read the
-  argument, or that a nested parser found nothing.
+  argument. Empty content in no group is `None`: a nested parser found nothing.
 - **What the reader checks**: every child of the list is an entry group, and the nodes of
   an entry are, noise aside, a key group and then nothing or a standalone-arguments node
   with one argument. Nodes after the value are not checked, since a tolerant parse has
   reported them. The first node that does not fit is named by `UnexpectedContent`. Asking for
   an argument that cannot exist is an error of its own (`ExtractError::NotACallable`,
-  `ArgumentIndexOutOfRange`), not a silent `None`, which means an absent argument.
+  `ArgumentIndexOutOfRange`), not a silent `None`, which means that none was written.
 
 Known limit: groups without a class are also what other parsers build as structure (the
 embellishments parser), so the missing class tells the two forms of *this* parser apart and

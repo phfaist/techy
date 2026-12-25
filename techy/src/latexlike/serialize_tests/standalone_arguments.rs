@@ -76,7 +76,7 @@ fn read(list: ParsedKeyVals<'_, Latexlike, ()>) -> Vec<String> {
     list.iter()
         .map(|entry| {
             let key_nodes = nodes(Some(entry.key_nodes()));
-            let value = entry.value().map(|v| (v.is_provided(), nodes(v.nodes()), nodes(v.content())));
+            let value = entry.value().map(|v| (v.nodes().is_some(), nodes(v.nodes()), nodes(v.content())));
             format!("{:?} {key_nodes:?} {value:?}", entry.key().ok())
         })
         .collect()
@@ -163,7 +163,7 @@ fn the_argument_specs_of_the_entries_read_back_as_the_ones_of_the_parser() {
     }
     // The parser of `title` found nothing: the value is provided, and empty.
     let title = after.get("title").unwrap().value().unwrap();
-    assert!(title.is_provided() && title.content().unwrap().is_empty());
+    assert!(title.content().unwrap().is_empty());
 
     // The owner of a value is the very spec of the callable as well.
     let node = after.get("a").unwrap().value().unwrap().node();

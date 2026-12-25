@@ -208,8 +208,8 @@ Group "[" "]"                     the list
 A pass over the whole tree meets these nodes as well. Recognize a value by the type of
 its spec, not by its empty name.
 
-The view spares you this structure. `keyvals_argument` answers `None` for an absent
-argument, and otherwise a
+The view spares you this structure. `keyvals_argument` answers `None` if no
+key-value argument was written, and otherwise a
 [`KeyValsArgument`](crate::extract::KeyValsArgument): `List` for a list, or `Plain`
 with the content nodes, if the argument was declared with the plain form and holds
 no separator. A list ([`ParsedKeyVals`](crate::extract::ParsedKeyVals)) gives its
@@ -230,7 +230,8 @@ you read:
 
 If the parser of a value is itself a `KeyValsArgumentParser`, read this value in the
 same way: `keyvals_argument(value.node(), 0)`. If that parser found no list, as in
-`style=`, the result is an error that names the node of the value itself.
+`style=`, the result is `None`, although the value is provided: no key-value argument was
+written. For `style={}`, the result is a list without entries.
 [Learn techy by example](crate::guide::learn_by_example#extracting-content) shows
 all of this in code.
 

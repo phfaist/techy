@@ -485,7 +485,8 @@ pub enum KeyValsArgument<'t, L: Lang, A = ()> {
     List(ParsedKeyVals<'t, L, A>),
 }
 
-/// Reads argument `index` of `node`. `None` if the argument is absent.
+/// Reads argument `index` of `node`. `None` if the argument is absent, or if it is provided
+/// with empty content in no group. [ruled by the owner after the review]
 pub fn keyvals_argument<'t, L: Lang, A>(node: NodeRef<'t, L, A>, index: usize)
     -> Result<Option<KeyValsArgument<'t, L, A>>, ExtractError>;
 
@@ -516,7 +517,6 @@ impl ParsedKeyValEntry<'t, L, A> {
 impl ParsedKeyValValue<'t, L, A> {
     pub fn node(&self) -> NodeRef<'t, L, A>;            // the standalone node, with the `=`
     pub fn spec(&self) -> &'t Arc<ArgumentSpec<L>>;
-    pub fn is_provided(&self) -> bool;
     pub fn nodes(&self) -> Option<NodeSlice<'t, L, A>>;    // the argument's region
     pub fn content(&self) -> Option<NodeSlice<'t, L, A>>;  // the designated content
     pub fn ext(&self) -> Option<&'t ArgumentExt<L>>;
@@ -529,7 +529,8 @@ Notes on the reader:
   separator by its text. [changed by the owner's ruling on the tree shape]
   - `keyvals_argument`: an absent argument is `None`. If the content is the children of a
     group with a class, it is a plain value; of a group without a class, a list, read by
-    `parsed_keyvals`. Content in no group is `UnexpectedContent`.
+    `parsed_keyvals`. Content in no group is `UnexpectedContent`; empty content in no group
+    is `None`, because no key-value argument was written. [ruled by the owner after the review]
   - `parsed_keyvals`: the node must be a group without a class, and every child an entry
     group (no class, empty opening delimiter). In an entry group, noise aside, the first
     node must be a key group (no class, empty delimiters), and the next one, if any, a
@@ -899,25 +900,29 @@ group "[" … "]"       no class     the list
 - **The span of a value node** begins right after the key and includes the key-value
   separator. `value.nodes()` includes the separator and the noise around it;
   `value.content()` does not.
-- **An empty value.** `draft` has no value. `draft=` has a provided value with empty content.
-  A value whose own parser found nothing (`mark=` with an optional star) is recorded the same
-  way: `is_provided()` is `true` for every parsed value. To tell the two apart, look at the
-  spec of the value.
+- **An empty value.** `draft` has no value: `entry.value()` is `None`. `draft=` has a value
+  with empty content. A value whose own parser found nothing (`mark=` with an optional star)
+  is recorded the same way. To tell the two apart, look at the spec of the value. The value
+  view has no `is_provided()`: whether an entry has a value is `entry.value().is_some()`.
+  [ruled by the owner after the review]
 
 **The reader.**
 
 - **The entry point is `extract::keyvals_argument(node, index)`.** It returns `None` for an
-  absent argument, `KeyValsArgument::Plain(nodes)` or `KeyValsArgument::List(list)`.
+  absent argument, `KeyValsArgument::Plain(nodes)` or `KeyValsArgument::List(list)`. It reads
+  the whole group of a list, also if the content designation covers only a part of its
+  children. [ruled by the owner after the review]
 - **A value that is itself a key-value argument** is read with
   `keyvals_argument(value.node(), 0)`. If its parser found no list (`style=`), the result is
-  `UnexpectedContent` that names the value node itself.
+  `None`; `style={}` is a list without entries. [ruled by the owner after the review]
 - **Use the reader only for arguments that a `KeyValsArgumentParser` read.** It cannot tell
   which parser ran. The `{…}` of a `GroupArgumentParser` comes back as a plain value.
 - **`get` returns the last entry** of a key. Duplicates, unknown keys and missing values are
   not diagnosed; FLM reports them.
 - **What it refuses**, as `ExtractError::UnexpectedContent` at the first node that does not
   fit:
-  - an argument whose content is in no group, such as a single token;
+  - an argument with content in no group, such as a single token (empty content in no group
+    is `None`); [ruled by the owner after the review]
   - for `parsed_keyvals`, a group with a class, such as `{a}` or the group of a plain value;
   - a child of a list that is not an entry group: characters, comments, whitespace too;
   - an entry whose first node, whitespace and comments aside, is not a key group;
@@ -1049,7 +1054,8 @@ Philippe has not decided these. Each is the choice this brief makes.
     - Section 5: a nested key-value argument is read with `keyvals_argument(value.node(), 0)`.
       `parsed_keyvals` refuses one in the plain form. [changed by the owner's ruling on the tree shape]
     - Section 5: `ExtractError::NotACallable` and `ExtractError::ArgumentIndexOutOfRange`, and
-      content that is a single token is `UnexpectedContent`.
+      content that is a single token is `UnexpectedContent`. Empty content in no group is
+      `None`. [ruled by the owner after the review]
     - Section 6.3: the list runs as a construct through `parse_construct`, so the descent guard
       counts nested lists.
     - Section 7.2: the wire form of the list parser's slots, the limit of 64 open lists
@@ -1112,3 +1118,10 @@ Philippe has ruled on all four points. The register states points 1 to 3 in
    - *Ruled afterwards:* a value whose parser reports it as absent is recorded as provided,
      with empty content. The list's record does not know what the value's parser takes for
      provided, and for a list the key-value separator means that the value is given.
+   - *Ruled afterwards:* `keyvals_argument` answers `None` for a provided argument whose
+     content is empty and in no group. The parser always requires delimiters, so no key-value
+     argument was written, and a valid input such as `[style=]` is no error. Content in no
+     group stays `UnexpectedContent` at the first content node. [ruled by the owner after the review]
+   - *Ruled afterwards:* a content designation that covers only a part of the children of a
+     list group stays as built: the reader goes by the group and reads all of it.
+     [ruled by the owner after the review]

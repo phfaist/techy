@@ -221,7 +221,7 @@ fn all_lists(root: NodeRef<'_, Latexlike>) -> Vec<String> {
                 let ids = |s: Option<techy::core::node::NodeSlice<'_, Latexlike>>| {
                     s.map(|s| s.iter().map(|n| order[&n.id()]).collect::<Vec<_>>())
                 };
-                format!("{:?} {} {:?} {:?}", Arc::as_ptr(v.spec()), v.is_provided(), ids(v.nodes()), ids(v.content()))
+                format!("{:?} {} {:?} {:?}", Arc::as_ptr(v.spec()), v.nodes().is_some(), ids(v.nodes()), ids(v.content()))
             });
             let key = e.key().map_err(|x| x.to_string());
             out.push(format!("{:?} {key:?} {value:?}", order[&e.node().id()]));

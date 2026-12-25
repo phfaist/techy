@@ -161,7 +161,7 @@ The argument's parser decides which reader applies:
 
 **Never swap them.** No reader can verify which parser ran: `keyvals_argument`
 returns an ordinary `{…}` or `[…]` argument as a plain value, unsplit. An argument
-whose content is in no group (a single token) is `ExtractError::UnexpectedContent`.
+with content in no group (a single token) is `ExtractError::UnexpectedContent`.
 
 Shape of a recorded list, for `\plot[width = {5cm}, draft]`:
 
@@ -188,7 +188,8 @@ Group "[" "]"            the list: NO class (`group_type()` is `None`)
 - `[a,,b]` has three children and two entries: a group with only whitespace, comments,
   or nothing in it is no entry, and the views skip it.
 
-Reading: `keyvals_argument` returns `Ok(None)` (absent argument),
+Reading: `keyvals_argument` returns `Ok(None)` (absent argument, or a provided one
+whose content is empty and in no group: no key-value argument was written),
 [`KeyValsArgument::List`](crate::extract::KeyValsArgument), or `Plain(content)`
 (only for a parser with the plain form).
 [`ParsedKeyVals`](crate::extract::ParsedKeyVals) has `iter()` (source order,
@@ -204,7 +205,7 @@ key that contains a callable, without affecting the other entries; `value()`:
 
 **A value that is itself a key-value argument** is read with
 `keyvals_argument(value.node(), 0)`. If its parser found no list (`style=`), the
-result is an `UnexpectedContent` that names the value node itself.
+result is `Ok(None)`; `style={}` is a list without entries.
 
 **What the reader refuses**, as
 [`ExtractError::UnexpectedContent`](crate::extract::ExtractError::UnexpectedContent)
