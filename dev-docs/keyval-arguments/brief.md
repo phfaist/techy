@@ -19,8 +19,8 @@ were read at version 0.2.0 (commit `b642968`).*
   read and re-emit, and writing them reports a typed error until package 2 lands.
 - **This folder is a work-branch document.** Remove it before the branch merges into
   `main`. The "implementation pending" notes that pointed to it are gone; what remains to
-  be removed are the paragraphs "Open:" in the three entries of the register, once
-  Philippe has ruled on section 13. [corrected during the build]
+  be removed is the paragraph "Open:" in [§dd-dr:keyvals-tree-shape], once the redesign of
+  section 13, point 4 is settled. [corrected during the build]
 
 ## 1. Purpose
 
@@ -270,8 +270,9 @@ A separator is found as a character token (D5). So:
   top level of a key stretch or of a default plain value, and the list's interior state
   may claim that character (`state.trigger_chars()`, `TriggerChars::may_start`), the
   parser records the warning `SeparatorReadAsSpecials` at that token. For the entry
-  separator this covers key stretches and default plain values; for the key-value
-  separator, key stretches.
+  separator this covers key stretches, default plain values, and the token right after any
+  value, where the error `UnexpectedContentAfterValue` follows the warning; for the
+  key-value separator, key stretches. [corrected during the build]
 - **The plain form.** No warning is recorded for an argument that turns out to be a
   plain value: the specials reading is the right one there.
 - **A value's own state.** If only the value's delta makes the character a specials
@@ -859,15 +860,23 @@ Section numbers are those of the request.
   key-value argument, in either form, and the plain form then differs from what
   `OptionalGroupArgumentParser` gives. Groups inside the list go through the driver
   (section 13, point 3).
-- **Blank lines.** With the preset's default paragraph-break style, a blank line in a list is
+- **Blank lines.** techy reports nothing of its own for a paragraph break in a list, and will
+  not (section 13, point 1). If FLM refuses them, it defines its own condition and reports it
+  when it reads the entries. With the preset's default paragraph-break style, a blank line is
   whitespace and is trimmed. If the driver records paragraph breaks as callables
-  (`ParagraphBreakStyle::Specials`), a blank line is content of the key or value, and after a
-  braced value it is `UnexpectedContentAfterValue`. A language that wants blank lines to be
-  layout turns the paragraph rules off in the state delta of the argument (section 13,
-  point 1).
-- **Specials that begin with a separator** (`,,`) hide it. The parser records the warning
-  `SeparatorReadAsSpecials`, except right after a value, where the specials are the error
-  `UnexpectedContentAfterValue` (section 13, point 2).
+  (`ParagraphBreakStyle::Specials`), a blank line is content of the key or value, after a
+  braced value it is `UnexpectedContentAfterValue`, and in a key that must be plain characters
+  it is `KeyNotPlainCharacters`.
+- **Blank lines as plain whitespace.** A language gets this in either style if it turns the
+  paragraph rules off in the state delta of the argument (`ParagraphOverrides::disable()`).
+  The delta covers the whole argument: a paragraph inside the braces of a value is lost as
+  well, and the opening delimiter may follow a blank line. Where braces should protect a
+  paragraph, do not use it.
+- **Specials that begin with a separator** (`,,`) hide it, and the parser records the warning
+  `SeparatorReadAsSpecials`. Right after a value, specials that begin with the entry separator
+  give this warning and then the error `UnexpectedContentAfterValue`, both at the specials;
+  a strict parse stops at the error. What follows a value is read under the state of the
+  list: with a raw-text value, `[code=a,,b]` is such a case (section 13, point 2).
 - **The brace pair of a value.** `KeyValsValueGroup::Class` counts only group rules that the
   state declares: under a state that reads braces as characters a value has no protection,
   and the list's own `[…]` never delimits a value. `KeyValsValueGroup::Rules` works under
@@ -926,6 +935,42 @@ Philippe has not decided these. Each is the choice this brief makes.
 13. **The claimed-separator warning** looks at the first character of a specials token
     only. A specials trigger that contains a separator later is not detected.
 14. **The preset** gains a helper for the standalone-arguments form and nothing else.
+15. **Settled during the build, for the owner to confirm.** The supervisor accepted these
+    points without a ruling. The text of a departure stands where it is marked "[corrected during
+    the build]" or "[added during the build]". Two points have no such mark: the heading
+    slugs are listed only here, and the last point is described in section 10.4.
+    - Section 3.1: an empty rule list, in `any_of` or for the brace pair, is a
+      misconfiguration.
+    - Section 3.6: a key without text is quoted as written in `UnexpectedContentAfterValue`,
+      and the list continues from the end that the recovery found, without reading the token
+      again.
+    - Section 3.7: the noise scans around a value also skip whitespace that the state reads as
+      characters.
+    - Section 3.7: a value's own brace rules are installed only where the state does not read
+      the same pair already, and only that pair stays temporary inside; in the class form the
+      list's own delimiters never delimit a value.
+    - Section 3.10: the span of `UnexpectedContentAfterValue` is the whitespace, if this alone
+      is the problem.
+    - Section 4.4: a `StandaloneArgumentsSpec` that a provider holds reports
+      `MisconfiguredParser` when it is invoked.
+    - Section 5: `KeyValsSyntax::new`, and the helper `latexlike::standalone_arguments_form`.
+    - Section 5: a nested key-value argument is read with `keyvals_argument(value.node(), 0)`,
+      not with `parsed_keyvals`.
+    - Section 5: `ExtractError::NotACallable` and `ExtractError::ArgumentIndexOutOfRange`, and
+      content that is a single token is `UnexpectedContent`.
+    - Section 6.3: the list runs as a construct through `parse_construct`, so the descent guard
+      counts nested lists.
+    - Section 7.2: the wire form of the list parser's slots, the limit of 64 open lists
+      (`NestingTooDeep`), and the iterative `Drop` of `StandaloneArgumentsSpec`.
+    - Section 7.2: the error variants `MissingArgumentsOwner`, `UnidentifiedArgumentSpec` and
+      `UnresolvedArgumentSpec`.
+    - The new heading slugs in the guides: `specs#key-value-arguments`,
+      `node_trees#key-value-lists`, `custom_lang#arguments-on-their-own` and
+      `serialize#arguments-on-their-own`.
+    - The serializer keeps the record of a running search in the user data of the session,
+      under a private type.
+    - A value's own delimiters do not protect the closing delimiter of the list inside an
+      argument of a callable, under a state that does not read those delimiters.
 
 ## 12. Release
 
@@ -936,39 +981,36 @@ Philippe has not decided these. Each is the choice this brief makes.
 - FLM's second work package starts once a release carries package 1. Package 2 can
   follow in the same release or in a later one.
 
-## 13. Open points
+## 13. Open points and rulings
 
-The code holds an interim choice for each of these. Philippe has not ruled. The entries of
-the register carry the same points in the paragraphs that start with "Open:". A ruling
-replaces them, and the matching passage of section 10.
+Philippe has ruled on points 1 to 3. The register states them in [§dd-dr:keyvals-argument].
+Point 4 is refused as built and under redesign; the entry [§dd-dr:keyvals-tree-shape]
+carries it in a paragraph that starts with "Open:". [corrected during the build]
 
-1. **A paragraph break that the driver records as a callable**
-   (`ParagraphBreakStyle::Specials`).
-   - *Interim choice:* it is content of a key or value.
-   - *Alternatives:* treat it as noise at the edges of keys and values; make it an error of
-     its own.
-   - *Recommendation:* keep. Document that a language turns the paragraph rules off in the
-     argument's state delta if blank lines should be layout.
-2. **The token after a value.**
-   - *Interim choice:* the list reads it under its own state, also after a default plain
-     value that stopped at a separator under the value's state. With `,,` as specials of the
-     list and a raw-text value, `[code=a,,b]` gives `UnexpectedContentAfterValue` at `,,`. No
-     `SeparatorReadAsSpecials` warning is recorded for specials right after a value.
-   - *Alternatives:* accept the end that the default plain value found; record the warning
-     there too.
-   - *Recommendation:* accept the end that the default plain value found, and record the
-     warning after any other value.
-3. **The group of the list.**
-   - *Interim choice:* the list stages its own group. `ParseDriver::make_group_parser` does
-     not see it, and the plain form equals `OptionalGroupArgumentParser` only for a driver
-     that keeps the standard group parser.
-   - *Alternative:* a driver hook for the list's group.
-   - *Recommendation:* keep.
-4. **Separators in the reader.**
-   - *Interim choice:* the tree does not record the separators, so the reader accepts a
-     characters node among a list's children if its non-whitespace characters are one and the
-     same character throughout the list. An ordinary group such as `{a}` or `{---}` thus
-     reads as a list without entries.
-   - *Alternatives:* skip every characters node there; read the separators from the
-     argument's parser.
-   - *Recommendation:* keep.
+1. **A paragraph break in a list: ruled.** The core reports nothing of its own for it and
+   gets no condition for it; a language that needs one provides it itself.
+   - What the driver records for the break decides. Whitespace characters are whitespace. A
+     node of its own (`ParagraphBreakStyle::Specials`) is content: of a key, of a value that
+     the default value parser reads, or after a complete value (`UnexpectedContentAfterValue`).
+   - *Rejected:* a core condition (`ParagraphBreakInKeyVals`); treating a break that is a
+     callable as noise at the edges of keys and values.
+2. **The token after a value: ruled.**
+   - The list reads it under its own state, also after a default plain value that stopped at a
+     separator under the value's state. With `,,` as specials of the list and a raw-text
+     value, `[code=a,,b]` gives `UnexpectedContentAfterValue` at `,,`.
+   - If the token is specials that begin with the entry separator, the warning
+     `SeparatorReadAsSpecials` is recorded at it, before the error. Specials that begin with
+     the key-value separator get no warning there.
+   - *Rejected:* accepting the end that the default plain value found.
+3. **The group of the list: ruled, "at least for now".** The list stages its own group,
+   `ParseDriver::make_group_parser` does not see it, and the plain form equals
+   `OptionalGroupArgumentParser` only for a driver that keeps the standard group parser. This
+   is documented.
+   - *Rejected for now:* a driver hook for the list's group.
+4. **Separators in the reader: refused, under redesign.**
+   - *What the code holds until then:* the tree does not record the separators, so the reader
+     accepts a characters node among a list's children if its non-whitespace characters are
+     one and the same character throughout the list. An ordinary group such as `{a}` or
+     `{---}` thus reads as a list without entries.
+   - *The ruling:* the reader must never guess. The shape of the tree of a list and the reader
+     are being redesigned with Philippe, so that the reader reads recorded data only.

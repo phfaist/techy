@@ -970,17 +970,22 @@ returns (nodes, StopCause) — the caller interprets the ending.
     a key-value separator follows it (then the key is empty, if the list trims keys). A
     separator inside a group or an invocation is content. Every stretch and every value
     starts from the interior state, so no state effect crosses entries. A specials token
-    that hides a separator from the list is a `SeparatorReadAsSpecials` warning.
+    that hides a separator from the list is a `SeparatorReadAsSpecials` warning. A
+    paragraph break has no condition of its own: it is noise or content, by the node that
+    the driver records for it.
   - *The plain form* (`with_plain_form`): an argument whose first stretch ends at the end
     of the list is a plain value, with the nodes and the content designation of
     `OptionalGroupArgumentParser`. The list's group is staged by the parser itself, not by
-    the driver's `make_group_parser`.
+    the driver's `make_group_parser`; the equality therefore holds for a driver that keeps
+    the standard group parser.
   - *Values.* Right after the key-value separator, the parser of the key's `ArgumentSpec`
     runs under the interior state plus the spec's delta. `KeyValsValueArgumentParser` is
     the default: one group of the configured kind (`KeyValsValueGroup`), or plain content
-    up to the entry separator. After a value only noise may precede the end of the entry;
+    up to the entry separator. After a value the list reads on under its own interior
+    state, whatever state the value had. Only noise may precede the end of the entry;
     anything else is `UnexpectedContentAfterValue`, and the nodes up to the next entry
-    separator stay in the entry.
+    separator stay in the entry. Specials that hide the entry separator at this place are
+    both the warning and this error.
   - *Trimming* moves the noise at the ends of keys and values out of them, and cuts a
     `Chars` node where whitespace is merged with other characters. In a language that
     obeys span tiling, owned text is never cut.

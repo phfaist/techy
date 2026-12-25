@@ -1224,14 +1224,9 @@ fn value_nodes_name_the_owner_and_share_one_spec_per_value_spec() {
 
 // --- specials that hide a separator ------------------------------------------------------------------
 
-/// Parses `input` with `\kv` = `argument` and the given specials defined, and `\off`, which
+/// The definitions with `\kv` = `argument` and the given specials, and `\off`, which
 /// disables specials for what follows it in the same run.
-fn parse_with_specials(
-    argument: KeyVals,
-    specials: &[&str],
-    input: &str,
-    recovery: Recovery,
-) -> ParseResult<Latexlike> {
+fn package_with_specials(argument: KeyVals, specials: &[&str]) -> Package<Latexlike> {
     let mut package = package(spec(argument));
     for trigger in specials {
         package.insert_specials(
@@ -1249,7 +1244,24 @@ fn parse_with_specials(
         "off",
         Arc::new(MacroSpec::new(vec![]).with_after_effect(off)),
     );
-    try_parse(&language(recovery, package), input).unwrap()
+    package
+}
+
+fn language_with_specials(
+    argument: KeyVals,
+    specials: &[&str],
+    recovery: Recovery,
+) -> Language<Latexlike> {
+    language(recovery, package_with_specials(argument, specials))
+}
+
+fn parse_with_specials(
+    argument: KeyVals,
+    specials: &[&str],
+    input: &str,
+    recovery: Recovery,
+) -> ParseResult<Latexlike> {
+    try_parse(&language_with_specials(argument, specials, recovery), input).unwrap()
 }
 
 #[test]
@@ -1265,21 +1277,192 @@ fn a_separator_that_ended_a_run_is_not_read_again_under_another_state() {
     }
 }
 
+/// Each diagnostic of a parse, in order: its severity, the text it points at and where.
+fn found(result: &ParseResult<Latexlike>) -> Vec<(Severity, &str, usize)> {
+    let entry = |d| (Diagnostic::severity(d), at(d), Diagnostic::span(d).start());
+    result.diagnostics.iter().map(entry).collect()
+}
+
 #[test]
 fn specials_of_the_lists_state_right_after_a_value() {
-    // What follows a value is read under the state of the list. In the second input, the
-    // value itself is raw text and ends at the first `,`.
-    for (input, tree, key) in [
-        (r"\kv[k={a},,b]", "[(('k') '=' =<{*'a'}> ,,<> 'b')]", "k"),
-        (r"\kv[code=a,,b]", "[(('code') '=' =<*'a'> ,,<> 'b')]", "code"),
-    ] {
-        let parser = with_code(list(), raw_text());
-        let result = parse_with_specials(parser, &[",,"], input, Recovery::Tolerant);
+    let trimmed = || {
+        with_code(list(), raw_text())
+            .with_key("own", spec(GroupArgumentParser::new(GroupType::Content)))
+            .with_key("opt", spec(OptionalGroupArgumentParser::any_of([pair("<", ">")])))
+    };
+    let untrimmed = || list_with(Syntax { trim_value_whitespace: false, ..syntax() });
+    let plain_form = || trimmed().with_plain_form(Some(GroupType::Content));
+    let cases: [(&dyn Fn() -> KeyVals, _, _, _, _); 9] = [
+        // A value in its own delimiters.
+        (&trimmed, r"\kv[k={a},,b]", "[(('k') '=' =<{*'a'}> ,,<> 'b')]", "k", 9),
+        (&plain_form, r"\kv[k={a},,b]", "[(('k') '=' =<{*'a'}> ,,<> 'b')]", "k", 9),
+        (&trimmed, r"\kv[k={a} ,,b,]", "[(('k') '=' =<{*'a'}> ' ' ,,<> 'b') ',']", "k", 10),
+        (&untrimmed, r"\kv[k={a} ,,b]", "[(('k') '=' =<{*'a'}> ' ' ,,<> 'b')]", "k", 10),
+        // Raw text up to the first `,`. What follows is read under the state of the list.
+        (&trimmed, r"\kv[code=a,,b]", "[(('code') '=' =<*'a'> ,,<> 'b')]", "code", 10),
+        (&trimmed, r"\kv[code=,,b]", "[(('code') '=' =<>∅ ,,<> 'b')]", "code", 9),
+        // A value that another parser read, or reported as absent.
+        (&trimmed, r"\kv[own={a},,b]", "[(('own') '=' =<{*'a'}> ,,<> 'b')]", "own", 11),
+        (&trimmed, r"\kv[opt=,,b]", "[(('opt') '=' =absent ,,<> 'b')]", "opt", 8),
+        // Later specials belong to content that is already reported.
+        (&trimmed, r"\kv[k={a},,b,,c]", "[(('k') '=' =<{*'a'}> ,,<> 'b' ,,<> 'c')]", "k", 9),
+    ];
+    for (parser, input, tree, key, position) in cases {
+        let result = parse_with_specials(parser(), &[",,"], input, Recovery::Tolerant);
         assert_eq!(dump(list_node(&result)), tree, "{input}");
+        assert_eq!(
+            found(&result),
+            [(Severity::Warning, ",,", position), (Severity::Error, ",,", position)],
+            "{input}"
+        );
+        let diagnostics: Vec<_> = result.diagnostics.iter().collect();
+        let hidden =
+            diagnostics[0].data().downcast_ref::<SeparatorReadAsSpecials>().unwrap();
+        assert_eq!((hidden.separator, hidden.specials.as_str()), (',', ",,"));
+        assert_eq!(titles(diagnostics[0]), titles(diagnostics[1]));
+        let unexpected =
+            diagnostics[1].data().downcast_ref::<UnexpectedContentAfterValue>().unwrap();
+        assert_eq!(unexpected.key, key, "{input}");
+
+        // A strict parse stops at the error.
+        let language = language_with_specials(parser(), &[",,"], Recovery::Strict);
+        let error = expect_error(try_parse(&language, input));
+        assert_eq!(error.identifier(), diagnostics[1].identifier());
+        assert_eq!(error.span().start(), position, "{input}");
+    }
+}
+
+#[test]
+fn a_value_that_reads_the_specials_itself_gives_one_warning_and_no_error() {
+    for recovery in [Recovery::Strict, Recovery::Tolerant] {
+        let result = parse_with_specials(list(), &[",,"], r"\kv[k=,,b]", recovery);
+        assert_eq!(dump(list_node(&result)), "[(('k') '=' =<*,,<> *'b'>)]");
+        assert_eq!(found(&result), [(Severity::Warning, ",,", 6)]);
+    }
+}
+
+#[test]
+fn no_warning_after_a_value_for_specials_that_do_not_hide_the_entry_separator() {
+    for (specials, input, position) in [
+        // A key-value separator is not expected after a value.
+        ("==", r"\kv[k={a}==b]", 9),
+        (";;", r"\kv[k={a};;b]", 9),
+        // The unexpected content begins before the specials.
+        (",,", r"\kv[k={a}b,,c]", 9),
+    ] {
+        let result = parse_with_specials(list(), &[specials], input, Recovery::Tolerant);
         let diagnostic = only_diagnostic(&result);
-        let condition =
-            diagnostic.data().downcast_ref::<UnexpectedContentAfterValue>().unwrap();
-        assert_eq!((condition.key.as_str(), at(diagnostic)), (key, ",,"));
+        assert!(diagnostic.data().downcast_ref::<UnexpectedContentAfterValue>().is_some());
+        assert_eq!(diagnostic.span().start(), position, "{input}");
+    }
+}
+
+/// The diagnostics of a tolerant parse, in order, as a letter and a position: `W` for
+/// [`SeparatorReadAsSpecials`], `E` for [`UnexpectedContentAfterValue`], `X` for any other.
+/// Checks that a strict parse stops at the first error, or records the same warnings.
+fn codes(
+    parser: impl Fn() -> KeyVals,
+    specials: &[&str],
+    style: ParagraphBreakStyle,
+    input: &str,
+) -> String {
+    let parse = |recovery| {
+        let package = package_with_specials(parser(), specials);
+        let language = Language::new(
+            LatexlikeDriver::new(recovery).with_paragraph_break_style(style),
+            ParsingState::lang_initial_with_packages([package]).unwrap(),
+        );
+        try_parse(&language, input)
+    };
+    let result = parse(Recovery::Tolerant).unwrap();
+    let first = result.diagnostics.iter().find(|d| d.severity() == Severity::Error);
+    if let Some(first) = first {
+        let error = expect_error(parse(Recovery::Strict));
+        assert_eq!(error.identifier(), first.identifier(), "{input:?}");
+        assert_eq!(error.span().range(), first.span().range(), "{input:?}");
+    } else {
+        assert_eq!(found(&parse(Recovery::Strict).unwrap()), found(&result), "{input:?}");
+    }
+    let code = |diagnostic: &Diagnostic| {
+        let letter = if diagnostic.data().is::<SeparatorReadAsSpecials>() {
+            'W'
+        } else if diagnostic.data().is::<UnexpectedContentAfterValue>() {
+            'E'
+        } else {
+            'X'
+        };
+        format!("{letter}{}", diagnostic.span().start())
+    };
+    result.diagnostics.iter().map(code).collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn the_warning_after_a_value_stands_at_the_token_of_the_error() {
+    // Whitespace and comments are skipped only if the list trims values, and a paragraph
+    // break recorded as a callable never is. Where they are not, they are the unexpected
+    // content, and the specials behind them get no warning.
+    let (chars, callable) = (ParagraphBreakStyle::Chars, ParagraphBreakStyle::Specials);
+    for (gap, trimmed, untrimmed) in [
+        ("", ["W9 E9"; 2], ["W9 E9"; 2]),
+        (" \n", ["W11 E11"; 2], ["W11 E11"; 2]),
+        ("%c\n", ["W12 E12"; 2], ["E9"; 2]),
+        (" %c\n ", ["W14 E14"; 2], ["E10"; 2]),
+        ("\n\n", ["W11 E11", "E9"], ["E9"; 2]),
+    ] {
+        let input = format!(r"\kv[k={{a}}{gap},,b]");
+        for (trim_value_whitespace, expected) in [(true, trimmed), (false, untrimmed)] {
+            let parser = || list_with(Syntax { trim_value_whitespace, ..syntax() });
+            for (style, expected) in [chars, callable].into_iter().zip(expected) {
+                assert_eq!(
+                    codes(parser, &[",,"], style, &input),
+                    expected,
+                    "{input:?}, trimming: {trim_value_whitespace}, {style:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn every_token_after_a_value_gets_its_own_diagnostics() {
+    let declares_specials = || {
+        let mut inner = Package::new("inner");
+        inner.insert_specials(CallableType::Specials, ",,", Arc::new(SpecialsSpec::new(vec![])));
+        ParsingStateDelta::new().scope_op(ScopeOp::Push(Arc::new(inner)))
+    };
+    let parser = || {
+        with_code(list(), declares_specials())
+            .with_key("own", spec(GroupArgumentParser::new(GroupType::Content)))
+            .with_key("see", spec(list()))
+    };
+    let semicolon = || list_with(Syntax { entry_separator: ';', ..syntax() });
+    let cases: [(&dyn Fn() -> KeyVals, &[&str], _, _); 16] = [
+        (&parser, &[",,"], r"\kv[k={a},,,,b]", "W9 E9"),
+        (&parser, &[",,"], r"\kv[k={a},,b,c={d},,e]", "W9 E9 W18 E18"),
+        (&parser, &[",,", "=="], r"\kv[k={a}==,,b]", "E9"),
+        // A nested list and the list around it each look at their own tokens.
+        (&parser, &[",,"], r"\kv[see=[k={a},,b],,c]", "W14 E14 W18 E18"),
+        (&parser, &[",,"], r"\kv[see=[k={a},,b],c]", "W14 E14"),
+        // A mandatory value is missing before the specials.
+        (&parser, &[",,"], r"\kv[see=,,b]", "X8 W8 E8"),
+        // The group parser reads specials as a value of a single expression.
+        (&parser, &[",,"], r"\kv[own=,,b]", "E10"),
+        (&parser, &[",,"], r"\kv[own=,,,,b]", "W10 E10"),
+        // Only the state of the value has the specials: the list reads two separators.
+        (&parser, &[], r"\kv[code={a},,b]", ""),
+        // The separator itself is specials.
+        (&parser, &[","], r"\kv[k={a},b]", "W9 E9"),
+        // The end of the list, and a list that is not closed.
+        (&parser, &[",,"], r"\kv[k={a},,]", "W9 E9"),
+        (&parser, &[",,"], r"\kv[k={a},,", "W9 E9 X3"),
+        (&parser, &[",,"], r"\kv[k={a},,b", "W9 E9 X3"),
+        // Another entry separator.
+        (&semicolon, &[",,", ";;"], r"\kv[k={a};;b]", "W9 E9"),
+        (&semicolon, &[",,", ";;"], r"\kv[k={a},,b]", "E9"),
+        (&semicolon, &[",,", ";;"], r"\kv[k={a};b,,c]", ""),
+    ];
+    for (parser, specials, input, expected) in cases {
+        assert_eq!(codes(parser, specials, ParagraphBreakStyle::Chars, input), expected, "{input}");
     }
 }
 
@@ -1361,6 +1544,74 @@ fn a_paragraph_break_recorded_as_a_callable_is_content() {
         assert_eq!(dump(list_node(&result)), tree);
         assert_eq!(result.diagnostics.len(), errors, "{input:?}");
         assert!(result.diagnostics.iter().all(|d| at(d) == "\n\n"));
+    }
+
+    let language = Language::new(
+        LatexlikeDriver::new(Recovery::Tolerant)
+            .with_paragraph_break_style(ParagraphBreakStyle::Specials),
+        ParsingState::lang_initial_with_packages([package(spec(
+            list().with_keys_as_plain_characters(),
+        ))])
+        .unwrap(),
+    );
+    let result = try_parse(&language, "\\kv[a,\n\nb]").unwrap();
+    let diagnostic = only_diagnostic(&result);
+    assert!(diagnostic.data().is::<KeyNotPlainCharacters>());
+    assert_eq!(at(diagnostic), "\n\n");
+}
+
+#[test]
+fn an_argument_without_paragraph_rules_reads_blank_lines_as_whitespace() {
+    for style in [ParagraphBreakStyle::Specials, ParagraphBreakStyle::Chars] {
+        let layout = ParsingStateDelta::new().rules(TokenRulesOverrides {
+            paragraphs: ParagraphOverrides::disable(),
+            ..TokenRulesOverrides::default()
+        });
+        let parser = list().optional().with_key("see", spec(list()));
+        let argument = ArgumentSpec::new_unnamed(parser).with_state_delta(layout);
+        let language = Language::new(
+            LatexlikeDriver::new(Recovery::Strict).with_paragraph_break_style(style),
+            ParsingState::lang_initial_with_packages([package(Arc::new(argument))]).unwrap(),
+        );
+        for (input, tree) in [
+            // Around keys, values and separators.
+            ("\\kv[\n\na\n\n,\n\nb]", "['\n\n' (('a')) '\n\n' ',' '\n\n' (('b'))]"),
+            (
+                "\\kv[a\n\n=\n\n{b}\n\n,c]",
+                "[(('a') '\n\n' '=' =<'\n\n' {*'b'}>) '\n\n' ',' (('c'))]",
+            ),
+            ("\\kv[a=\n\nb\n\n]", "[(('a') '=' =<'\n\n' *'b' '\n\n'>)]"),
+            // Inside a key or a value.
+            ("\\kv[a\n\nb=c\n\nd]", "[(('a\n\nb') '=' =<*'c\n\nd'>)]"),
+            // Groups inherit the state: braces do not bring the paragraph break back.
+            ("\\kv[a={b\n\nc}]", "[(('a') '=' =<{*'b\n\nc'}>)]"),
+            ("\\kv[a=\\b{x\n\ny}]", "[(('a') '=' =<*b<{'x\n\ny'}>>)]"),
+            // A nested list inherits it as well.
+            (
+                "\\kv[see=\n\n[x\n\n,y]\n\n]",
+                "[(('see') '=' =<'\n\n' *[(('x')) '\n\n' ',' (('y'))]>) '\n\n']",
+            ),
+            // The state holds for the argument's opening delimiter, too.
+            ("\\kv\n\n[a,b]", "[(('a')) ',' (('b'))]"),
+        ] {
+            let result = try_parse(&language, input).unwrap();
+            assert_eq!(dump(list_node(&result)), tree, "{input:?}");
+            assert!(result.diagnostics.is_empty());
+        }
+        // With the paragraph rules on, a blank line keeps the list from opening.
+        let with_rules = Language::new(
+            LatexlikeDriver::new(Recovery::Strict).with_paragraph_break_style(style),
+            ParsingState::lang_initial_with_packages([package(spec(list()))]).unwrap(),
+        );
+        let error = expect_error(try_parse(&with_rules, "\\kv\n\n[a,b]"));
+        assert!(error.data().is::<MissingMandatoryArgument>());
+        // Outside the argument, the paragraph rules are what they were.
+        let result = try_parse(&language, "\\kv[a]b\n\nc").unwrap();
+        let is_specials = matches!(style, ParagraphBreakStyle::Specials);
+        assert_eq!(
+            result.tree.root().children().iter().any(|n| dump(n) == "\n\n<>"),
+            is_specials
+        );
     }
 }
 

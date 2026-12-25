@@ -190,12 +190,22 @@ Rules and pitfalls:
   [`with_expression_fallback(false)`](crate::core::constructs::GroupArgumentParser::with_expression_fallback).
 - **Unknown keys, repeated keys, and missing values are not reported.** Check
   them when reading the list.
+- **Paragraph breaks are not reported.** Default style: whitespace, trimmed.
+  [`ParagraphBreakStyle::Specials`](crate::latexlike::ParagraphBreakStyle::Specials):
+  a node, so content of the key or value, and `UnexpectedContentAfterValue` after a
+  complete value (`{a}`). To refuse them, check when reading the list. To make
+  blank lines plain whitespace in either style, use
+  [`ParagraphOverrides::disable`](crate::core::token::ParagraphOverrides::disable)
+  in the state delta of the *argument's* spec; it reaches inside `{…}`, too.
 - After a value, only whitespace and comments may precede the next entry
   separator; `[title={a} b]` is
   [`UnexpectedContentAfterValue`](crate::core::constructs::UnexpectedContentAfterValue).
 - Separators inside a group or a callable's argument are content. A separator
   that begins specials (`,,`) separates nothing: warning
   [`SeparatorReadAsSpecials`](crate::core::constructs::SeparatorReadAsSpecials).
+  Right after a value, specials that begin with the *entry* separator
+  (`[title={a},,b]`) give this warning and then the error
+  `UnexpectedContentAfterValue` at the same place; other specials give the error only.
 - Stray separators make no entries: `[a, , b,]` has two.
 - State changes made in one entry (a definition, say) do not reach the next.
 - Misconfiguration (a key given twice, equal or whitespace separators, an empty

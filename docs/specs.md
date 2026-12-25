@@ -352,20 +352,34 @@ Without the plain form, every argument is a list, and `[My tag]` has the one key
 delimiter, the parser has three conditions of its own:
 
 - [`UnexpectedContentAfterValue`](crate::core::constructs::UnexpectedContentAfterValue)
-  (error): something follows a value before the next entry separator, as in
-  `[caption={a} b]`;
+  (error): something other than whitespace and comments follows a value before the
+  next entry separator, as in `[caption={a} b]`;
 - [`KeyNotPlainCharacters`](crate::core::constructs::KeyNotPlainCharacters)
   (error): a key contains a group, a callable or a comment, in a list that allows
   characters only;
 - [`SeparatorReadAsSpecials`](crate::core::constructs::SeparatorReadAsSpecials)
   (warning): the language reads a separator as the beginning of specials, for
-  instance of `,,`, so that it does not separate anything.
+  instance of `,,`, so that it does not separate anything. Right after a value, specials
+  are unexpected content as well. If they begin with the entry separator, as in
+  `[caption={a},,b]`, you get this warning and then the error; other specials give the
+  error only.
 
 **What is left to you.** An unknown key, a repeated key and a key without a value
 are not reported, because only your definition knows what is allowed. Check them
 when you read the list.
 [Learn techy by example](crate::guide::learn_by_example#extracting-content) shows
 such a loop.
+
+A paragraph break is not reported either. In the preset's default style it is
+whitespace, trimmed like other whitespace. Under
+[`ParagraphBreakStyle::Specials`](crate::latexlike::ParagraphBreakStyle::Specials) it
+is a node, and so it is content of the key or value it stands in, and unexpected
+content after a complete value such as `{a}`. If your language does not allow
+paragraph breaks in a list, report them when you read the list. If blank lines
+should be plain whitespace in either style, turn the paragraph rules off in the
+state delta of the argument
+([`ParagraphOverrides::disable`](crate::core::token::ParagraphOverrides::disable)).
+This covers the whole argument, including the inside of `{…}`.
 
 **The pitfall: a value parser with a single-expression fallback.** The parser of a
 value does not know the separators of the list. If `caption` above had the code

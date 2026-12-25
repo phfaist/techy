@@ -116,6 +116,11 @@ use super::{
 /// empty, at the position after the value, if in a tolerant parse the token there cannot
 /// be read.
 ///
+/// What follows a value is read under the parsing state of the list, whatever state the
+/// value itself has. If the language reads the entry separator there as the beginning of
+/// specials, as in `[title={a},,b]` with the specials `,,`, the specials are unexpected
+/// content, and the warning [`SeparatorReadAsSpecials`] is recorded before this error.
+///
 /// In a tolerant parse, the parser reads on to the next entry separator or to the end of
 /// the list, and keeps the nodes in the entry, after its value. A strict parse stops at
 /// this error.
@@ -162,8 +167,13 @@ pub struct KeyNotPlainCharacters;
 /// begin with the entry separator, because the key-value separator has no meaning there. It
 /// is not recorded for an argument that turns out to be a plain value
 /// ([`with_plain_form`](KeyValsArgumentParser::with_plain_form)), nor for specials that
-/// only the parsing state of one value declares. Specials that stand right after a value are
-/// reported as [`UnexpectedContentAfterValue`] instead.
+/// only the parsing state of one value declares.
+///
+/// After a value, the warning is recorded if the unexpected content that
+/// [`UnexpectedContentAfterValue`] reports begins with such specials. Here, too, only the
+/// entry separator counts, the one separator that can stand after a value.
+/// `[title={a},,b]` gives the warning and then the error, both at `,,`. Specials further on
+/// in the unexpected content get no warning.
 ///
 /// The warning does not change the result of the parse, and does not stop a strict parse.
 #[derive(Debug, Clone, PartialEq, Eq, DiagnosticInfo)]
@@ -425,6 +435,30 @@ pub struct StandaloneArgumentsForm<L: Lang> {
 /// definition made inside one entry has no effect on the following entries.
 ///
 /// The parser does not report an unknown key, a repeated key or a key without a value.
+///
+/// # Paragraph breaks
+///
+/// The parser reports nothing of its own for a paragraph break in the list. What the
+/// language records for the break decides how it is read:
+///
+/// - Whitespace characters are whitespace, and are left out of keys and values as other
+///   whitespace is. This is the default style of the latexlike preset.
+/// - A node that is not characters is content like any other node. The preset's
+///   [`ParagraphBreakStyle::Specials`](crate::latexlike::ParagraphBreakStyle::Specials)
+///   records a callable. It is then part of the key, or of a value that the default value
+///   parser reads without delimiters. After a value that is complete, such as
+///   `{a}`, it is reported as [`UnexpectedContentAfterValue`], and in a key that must be
+///   plain characters as [`KeyNotPlainCharacters`].
+///
+/// A language that does not allow paragraph breaks in a list reports them itself, when it
+/// reads the entries.
+///
+/// To make blank lines plain whitespace in either style, turn the paragraph rules off in the
+/// [`parsing_state_delta`](ArgumentSpec::parsing_state_delta) of the argument's spec, with
+/// [`ParagraphOverrides::disable`](crate::core::token::ParagraphOverrides::disable). This
+/// applies to everything in the argument, so braces do not bring paragraph breaks back:
+/// a blank line inside `title={…}` is plain whitespace, too. The opening delimiter of the
+/// list may then also follow a blank line.
 ///
 /// # Content
 ///
@@ -1493,7 +1527,9 @@ where
     ///
     /// `Ok(Ok(()))` if a separator, the end of the list or the end of the input follows; the
     /// reader then stands at the start of that token. `Ok(Err(span))` if something else
-    /// follows, at `span`; the reader then stands before it, its pre-space included.
+    /// follows, at `span`; the reader then stands before it, its pre-space included. If this
+    /// is a specials token that hides the entry separator, the warning about it is recorded
+    /// here, before the caller reports the error.
     fn scan_after_value(
         &self,
         cx: &mut ParseContext<'_, '_, L>,
@@ -1516,6 +1552,11 @@ where
             _ => false,
         };
         if !ends_entry {
+            // Only the entry separator is expected here.
+            let hidden =
+                HiddenSeparator::at(&next, &*cx.tokens, self.list.syntax.entry_separator);
+            let state = Arc::clone(&cx.state);
+            warn_hidden_separators(cx, &state, hidden);
             return Ok(Err(cx.tokens.source_span_of(&next)));
         }
         if !trim {
@@ -1535,7 +1576,9 @@ where
 
     /// Recovery after [`UnexpectedContentAfterValue`]: the nodes up to the next entry
     /// separator or the end of the list, and which of the two it is. A key-value separator is
-    /// content here.
+    /// content here. Specials that hide a separator get no warning in this run: the content is
+    /// already reported, and [`scan_after_value`](Self::scan_after_value) has looked at the
+    /// first token.
     fn read_to_entry_separator(
         &self,
         cx: &mut ParseContext<'_, '_, L>,
@@ -1867,15 +1910,15 @@ impl<L: Lang> HiddenSeparator<L> {
     }
 }
 
-/// Records the [`SeparatorReadAsSpecials`] warnings of one content run. `list_state` is the
-/// interior state of the list: a separator that only another state reads as specials is the
-/// decision of whoever set up that state.
+/// Records the [`SeparatorReadAsSpecials`] warnings of one content run, or of the token
+/// after a value. `list_state` is the interior state of the list: a separator that only
+/// another state reads as specials is the decision of whoever set up that state.
 // Pushed rather than reported through `recover`: a warning never aborts a parse (the
 // `DescentLimitApproaching` path of `parse_construct`).
 fn warn_hidden_separators<L: Lang>(
     cx: &mut ParseContext<'_, '_, L>,
     list_state: &ParsingState<L>,
-    hidden_separators: Vec<HiddenSeparator<L>>,
+    hidden_separators: impl IntoIterator<Item = HiddenSeparator<L>>,
 ) {
     for HiddenSeparator { separator, specials, span } in hidden_separators {
         if !list_state.trigger_chars().is_some_and(|chars| chars.may_start(separator)) {

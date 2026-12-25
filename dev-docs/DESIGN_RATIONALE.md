@@ -6477,19 +6477,23 @@ consumer after every rewrite, and cannot give a value a parser or a state of its
   rule lists (`any_of`; `KeyValsValueGroup::Rules` where values can occur), which could
   never match anything.
 
-Open: *a paragraph break that the driver records as a callable*
-(`ParagraphBreakStyle::Specials`) is content of a key or value. Alternatives: treat it as
-noise at the edges of keys and values; make it an error of its own.
-
-Open: *the token after a value* is read under the list's state, also where a default plain
-value stopped at a separator under a state of its own; and specials that stand right after a
-value get the content-after-value error without a `SeparatorReadAsSpecials` warning.
-Alternatives: accept the end that the default plain value found; record the warning there
-too.
-
-Open: *the list stages its own group*, so `ParseDriver::make_group_parser` does not see it,
-and the plain form equals `OptionalGroupArgumentParser` only for a driver that keeps the
-standard group parser. Alternative: a driver hook for the list's group.
+- **A paragraph break gets no condition of its own** (user). What the driver records for it
+  decides: whitespace characters are whitespace; a node of its own
+  (`ParagraphBreakStyle::Specials`) is content of the key or value, and unexpected content
+  after a complete value. A list has no use for a paragraph break at its top level, since
+  braces protect one in a key or value, but whether to refuse it is the language's
+  decision, and the language reports it when it reads the entries. An argument spec whose
+  delta turns the paragraph rules off makes blank lines plain whitespace in either style,
+  inside the braces of a value too.
+- **The token after a value is read under the list's state** (user), also where a plain
+  value ended at a separator under a state of its own: the value's parser decides where the
+  value ends, the list decides what follows. With `,,` as specials of the list and a
+  raw-text value, `[code=a,,b]` is content after a value. If this token is specials that
+  begin with the *entry* separator, the one expected there, `SeparatorReadAsSpecials` is
+  recorded before the error: the error alone does not say why the separator was not found.
+- **The list stages its own group** (user, for now). `ParseDriver::make_group_parser` does
+  not see it, so the plain form equals `OptionalGroupArgumentParser` only for a driver that
+  keeps the standard group parser. This limit is documented; no driver needs more yet.
 
 Rejected alternatives: *the plain form whenever no `=` occurs* (the request's rule) —
 commas read before the first `=` would have to be cut out of staged chars nodes once the
@@ -6505,10 +6509,16 @@ trigger filter is a conservative superset, and it would warn on lists that read
 correctly; *cutting owned text into two pieces that share a span* — see the trimming
 bullet; *every group of the class delimits a value, temporary rules included* — the list's
 own delimiters would, too; *installing the value's brace pair always*, and *re-reading the
-token after the recovery* — see the brace-pair and values bullets.
+token after the recovery* — see the brace-pair and values bullets; *a core condition for a
+paragraph break* (`ParagraphBreakInKeyVals`) — a language that needs it can provide it;
+*a paragraph break that is a callable as noise at the edges of keys and values* — a
+callable is content everywhere else; *accepting the end that the default value parser
+found* — the list would take a separator that its own state does not read; *a driver hook
+for the list's group* — no driver needs it.
 
 Revisit if: a language must claim a separator character as specials inside its lists
-(then: a token rule for plain characters), or a separator must be a string.
+(then: a token rule for plain characters), a separator must be a string, or a driver with
+its own group parser must see the group of a list.
 
 #### Tree shape of a key-value list; the reader is a view [§dd-dr:keyvals-tree-shape]
 
@@ -6540,10 +6550,10 @@ for a list, and one that is not a group is `UnexpectedContent`: no form of a key
 argument records it, so calling it a plain value would hide that another parser read the
 argument.
 
-Open: *separators are not recorded in the tree*, so the reader accepts a characters node
-among a list's children if its non-whitespace characters are one and the same character
-throughout the list. Alternatives: skip every characters node there; read the separators
-from the argument's parser.
+Open: *how the reader finds the separators and tells a list from a plain value*. The user
+refused the reader's rule that takes a characters node for a separator by its content. The
+tree shape and the reader are being redesigned so that the reader reads recorded data
+only; until then the code holds the refused rule.
 
 Rejected alternatives: *an entry as a specials-form callable named by its key, the value
 its argument* — each key then needs a declared callable spec, and a key cannot hold nodes;
@@ -7967,6 +7977,9 @@ re-opens a settled argument:
   `check_span_tiling_node`. No mode name is coined
   for the other regime either: documentation says "a language with `OBEYS_SPAN_TILING =
   false`".
+- From the key-value argument build ([§dd-dr:keyvals-argument]): `ParagraphBreakInKeyVals`
+  — a proposed core condition, refused before it was built; a language that refuses
+  paragraph breaks in a list reports them itself.
 
 ## Crate organization and dependency model [§dd-dr:crates]
 
