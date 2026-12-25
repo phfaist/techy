@@ -8,7 +8,7 @@ use crate::constructs::{
     ConstructParserResult, KeyValsArgumentParser, KeyValsSyntax, KeyValsValueGroup,
     MarkerArgumentParser, ParseContext,
 };
-use crate::extract::{keyvals_argument, parsed_keyvals, KeyValsArgument, ParsedKeyVals};
+use crate::extract::{keyvals_argument, KeyValsArgument, ParsedKeyVals};
 use crate::latexlike::{standalone_arguments_form, GroupType};
 use crate::node::{display_tree, NodeRef};
 use crate::serialize::SerialValueError;
@@ -89,7 +89,7 @@ fn value_spec<'t>(list: ParsedKeyVals<'t, Latexlike, ()>, key: &str) -> &'t Spec
 
 /// The list that is the value of the last entry `key`.
 fn value_list<'t>(list: ParsedKeyVals<'t, Latexlike, ()>, key: &str) -> ParsedKeyVals<'t, Latexlike, ()> {
-    parsed_keyvals(list.get(key).unwrap().value().unwrap().content().unwrap().get(0).unwrap()).unwrap()
+    list_of(list.get(key).unwrap().value().unwrap().node(), 0)
 }
 
 fn str_value(text: &str) -> SerialValue {
@@ -161,7 +161,9 @@ fn the_argument_specs_of_the_entries_read_back_as_the_ones_of_the_parser() {
         let expected = if entry.key().is_ok_and(|key| key == "title") { &title } else { &unknown };
         assert!(Arc::ptr_eq(value.spec(), expected), "{entry:?}");
     }
-    assert!(!after.get("title").unwrap().value().unwrap().is_provided());
+    // The parser of `title` found nothing: the value is provided, and empty.
+    let title = after.get("title").unwrap().value().unwrap();
+    assert!(title.is_provided() && title.content().unwrap().is_empty());
 
     // The owner of a value is the very spec of the callable as well.
     let node = after.get("a").unwrap().value().unwrap().node();

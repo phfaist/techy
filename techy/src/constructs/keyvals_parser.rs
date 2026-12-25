@@ -24,25 +24,44 @@
 //!
 //! # The tree of a list
 //!
-//! The node of the list is the group of the argument's delimiters. Its children are the
-//! entries, the entry separators, and the whitespace and comments around them:
+//! The argument `[a = 1, b]` is recorded as follows (a delimiter pair stands after each
+//! group):
+//!
+//! ```text
+//! group "[" … "]"                 the list
+//! ├─ group "" … ","               the entry `a = 1,`
+//! │  ├─ group "" … ""             its key
+//! │  │  └─ Chars "a"
+//! │  └─ callable ""               its value, with the region:
+//! │     ├─ Chars " "
+//! │     ├─ Chars "="              the key-value separator
+//! │     ├─ Chars " "
+//! │     └─ Chars "1"              the content
+//! └─ group "" … ""                the entry ` b`
+//!    ├─ Chars " "
+//!    └─ group "" … ""             its key
+//!       └─ Chars "b"
+//! ```
 //!
 //! | node | recorded as |
 //! |---|---|
-//! | an entry | a group without a class and with empty delimiters; its first child is the key |
+//! | the list | a group without a class, with the delimiters of the argument; its children are the entries |
+//! | an entry | a group without a class and with an empty opening delimiter; its closing delimiter is the entry separator, or empty if the end of the list ends the entry |
 //! | a key | a group without a class and with empty delimiters, over the nodes of the key |
-//! | a separator | a [`Chars`](NodeKind::Chars) node that holds the separator |
-//! | a value | a [`Callable`](NodeKind::Callable) node with an empty name, whose spec is a [`StandaloneArgumentsSpec`] and whose one argument is the value |
+//! | a value | a [`Callable`](NodeKind::Callable) node with an empty name, whose spec is a [`StandaloneArgumentsSpec`] and whose one argument is the value; the key-value separator belongs to the region of this argument, before its content |
 //!
-//! After the key, an entry with a value holds the whitespace and comments before the
-//! key-value separator, the separator, and the value. A bare key is an entry that holds
-//! the key and nothing else, so it differs from a key with an empty value (`draft=`).
+//! An entry holds everything between two entry separators, whitespace and comments
+//! included. A bare key has no value node, so it differs from a key with an empty value
+//! (`draft=`). Where nothing but whitespace and comments stands between two separators, as in
+//! `[a, ,b]`, there is a group of the form of an entry that holds no key. The reader does not
+//! count it as an entry.
 //!
-//! The content of the argument is the group node of the list itself. With
+//! The content of the argument is the children of the group. With
 //! [`with_plain_form`](KeyValsArgumentParser::with_plain_form), an argument in which no
 //! separator stands at the top level is not a list: it is recorded as
 //! [`OptionalGroupArgumentParser`](super::OptionalGroupArgumentParser) records an
-//! argument, with the children of the group as the content.
+//! argument. The group then has the class of its delimiters, which tells the two forms
+//! apart.
 //!
 //! # Values
 //!
@@ -63,7 +82,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::cell::{Cell, RefCell};
+use core::cell::RefCell;
 use core::fmt;
 
 use crate::engine::{Frame, FrameTitle, ParseDriver};
@@ -231,6 +250,9 @@ pub struct KeyValsSyntax<L: Lang> {
     /// therefore not in the source, stays in the key, unless the text is whitespace alone.
     /// Only a language without span tiling
     /// ([`Lang::OBEYS_SPAN_TILING`](crate::core::Lang::OBEYS_SPAN_TILING)) trims it as well.
+    ///
+    /// The whitespace and comments that are left out are nodes of the entry, before and after
+    /// the key; those between a key and its key-value separator are nodes of the value.
     ///
     /// If `false`, the whitespace and comments around a key are part of it. Whitespace and
     /// comments alone between two entry separators are not an entry in either case.
@@ -416,13 +438,15 @@ pub struct StandaloneArgumentsForm<L: Lang> {
 /// the default value parser a parsing state of its own, use
 /// [`value_parser`](KeyValsArgumentParser::value_parser).
 ///
-/// Three kinds of entry differ in the tree and for the reader:
+/// Two kinds of entry differ in the tree and for the reader:
 ///
 /// - A bare key (`draft`) has no value.
-/// - A value with nothing in it (`draft=`), read by the default value parser, is provided,
-///   with empty content.
-/// - A value whose own parser reports the argument as absent, for instance the parser of an
-///   optional `[…]` that is not there, is recorded as an absent argument.
+/// - A key with a key-value separator has a value, even if nothing follows the separator:
+///   the value of `draft=` is provided, and its content is empty.
+///
+/// A value is also provided, with empty content, if its own parser reports the argument as
+/// absent, for instance the parser of an optional `[…]` that is not there. The key-value
+/// separator is part of the argument, so an argument is there.
 ///
 /// The parser of a value does not know the separators of the list. One that also accepts a
 /// single expression, as [`GroupArgumentParser::new`](super::GroupArgumentParser::new) does
@@ -462,20 +486,55 @@ pub struct StandaloneArgumentsForm<L: Lang> {
 ///
 /// # Content
 ///
-/// The argument's content is the group node of the list, with its delimiters. Only with
-/// [`with_plain_form`](KeyValsArgumentParser::with_plain_form), and only for an argument
-/// without a separator at the top level, is it the nodes inside the group.
+/// The argument's content is the children of its group: the entries of a list, or the nodes
+/// of a plain value ([`with_plain_form`](KeyValsArgumentParser::with_plain_form)). The
+/// delimiters are not part of it. A [`transform`](crate::transform) pass that replaces the
+/// content of a list keeps them.
 ///
 /// # The tree of a list
 ///
-/// The children of the list are its entries, the entry separators, and the whitespace and
-/// comments around the entries. An entry is a group without a class and with empty
-/// delimiters, and its first child is the key, another such group over the nodes of the
-/// key. If a value follows, the entry also holds the whitespace and comments before the
-/// separator, the separator as a [`Chars`](NodeKind::Chars) node, and the value: a
-/// [`Callable`](NodeKind::Callable) node with an empty name and a
-/// [`StandaloneArgumentsSpec`], whose one argument is the value. A bare key is an entry
-/// with one child, so it differs from a key with an empty value.
+/// The list `[a = 1, b]` is recorded as follows (a delimiter pair stands after each group):
+///
+/// ```text
+/// group "[" … "]"                 the list
+/// ├─ group "" … ","               the entry `a = 1,`
+/// │  ├─ group "" … ""             its key
+/// │  │  └─ Chars "a"
+/// │  └─ callable ""               its value, with the region:
+/// │     ├─ Chars " "
+/// │     ├─ Chars "="              the key-value separator
+/// │     ├─ Chars " "
+/// │     └─ Chars "1"              the content
+/// └─ group "" … ""                the entry ` b`
+///    ├─ Chars " "
+///    └─ group "" … ""             its key
+///       └─ Chars "b"
+/// ```
+///
+/// - **The list** is a group with the delimiters of the argument and *without a class*
+///   ([`GroupData::group_type`] is `None`). Only a plain value has a group with the class of
+///   its delimiters. The children of the list are its entries and nothing else.
+/// - **An entry** is a group without a class and with an empty opening delimiter. Its closing
+///   delimiter is the entry separator, or empty if the end of the list ends the entry. An
+///   entry holds all nodes of its part of the list, so the span of its node includes the
+///   whitespace and comments around the key and the value, and the separator.
+/// - **The key** is a group without a class and with empty delimiters over the nodes of the
+///   key. Whitespace and comments that are not part of the key stand before it, and, for a
+///   bare key, after it.
+/// - **The value** follows the key immediately: a [`Callable`](NodeKind::Callable) node with
+///   an empty name and a [`StandaloneArgumentsSpec`], whose one argument is the value. The
+///   region of this argument begins right after the key. It holds the key-value separator as
+///   a [`Chars`](NodeKind::Chars) node, with the whitespace and comments around it, and then
+///   what the parser of the value returned. The separator is never part of the content. A bare
+///   key has no value node.
+/// - **After the value** stand the whitespace and comments before the entry separator that
+///   the parser of the value did not read, and in a tolerant parse the content that is
+///   reported as [`UnexpectedContentAfterValue`].
+///
+/// Where only whitespace and comments stand between two entry separators, or nothing at all,
+/// there is a group like that of an entry, but without a key: the list `[a,,b]` has three
+/// children and two entries. After the last separator, there is such a group only if
+/// something stands there.
 ///
 /// This parser reads the group of the list itself. A group parser that a driver supplies
 /// ([`ParseDriver::make_group_parser`](crate::core::ParseDriver::make_group_parser)) is
@@ -603,8 +662,8 @@ impl<L: LangHasGroups> KeyValsArgumentParser<L> {
     /// Without this setting, every argument is a list, and `[My tag]` is a list of one bare
     /// key.
     ///
-    /// The argument's content tells the two forms apart: it is the group node of the list
-    /// for a list, and the nodes inside a group for a plain value.
+    /// The group of the argument tells the two forms apart: it has no class for a list, and
+    /// the class of its delimiters for a plain value.
     /// [`extract::keyvals_argument`](crate::extract::keyvals_argument) makes this distinction.
     pub fn with_plain_form(mut self, unwrap_lone_group: Option<L::GroupTypeId>) -> Self {
         self.plain_form = Some(PlainForm { unwrap_lone_group });
@@ -779,19 +838,14 @@ where
             rule,
             standalone_specs: Vec::new(),
         };
-        let (KeyValsGroup { group, is_plain }, _delta) =
-            cx.parse_construct(&mut list_parser, Some(contents_state), None)?;
+        let (group, _delta) = cx.parse_construct(&mut list_parser, Some(contents_state), None)?;
 
-        let content = match &self.plain_form {
-            Some(plain_form) if is_plain => {
-                let parent = plain_content_parent(cx, group, plain_form.unwrap_lone_group);
-                ContentNodes::InChildrenOf(parent, 0..staged_child_count(cx, parent))
-            }
-            _ => {
-                let index = noise.nodes.len() as u32;
-                ContentNodes::InRegion(index..index + 1)
-            }
-        };
+        // The children of the group are the content in both forms. Only a plain value can have
+        // a lone child of a class to look through: the children of a list have no class.
+        let unwrap_lone_group =
+            self.plain_form.as_ref().and_then(|plain_form| plain_form.unwrap_lone_group);
+        let parent = content_parent(cx, group, unwrap_lone_group);
+        let content = ContentNodes::InChildrenOf(parent, 0..staged_child_count(cx, parent));
         noise.nodes.push(group);
         Ok(Some(ParsedArgumentNodes::new(noise.nodes, content, Default::default())))
     }
@@ -1090,14 +1144,9 @@ struct KeyValsListParser<'p, L: Lang> {
     standalone_specs: Vec<(Arc<ArgumentSpec<L>>, Arc<dyn CallableSpec<L>>)>,
 }
 
-/// The staged group of a key-value argument, and which of the two forms it is.
-struct KeyValsGroup {
-    group: BuildId,
-    is_plain: bool,
-}
-
 /// What stands inside the delimiters of a key-value argument.
 struct ListContents<L: Lang> {
+    /// The entry groups of a list, or the nodes of a plain value as read.
     nodes: Vec<BuildId>,
     is_plain: bool,
     end: ListEnd<L>,
@@ -1113,29 +1162,32 @@ enum ListEnd<L: Lang> {
     EndOfInput,
 }
 
-/// One run of the content loop at the top level of the list, up to the next separator.
-struct Stretch<L: Lang> {
-    nodes: Vec<BuildId>,
-    /// The specials that begin with a separator ([`SeparatorReadAsSpecials`]).
-    hidden_separators: Vec<HiddenSeparator<L>>,
-    end: StretchEnd<L>,
-}
-
-/// How a stretch ends. The token it ends at is not consumed.
+/// How a stretch ends: the part of a list between two entry separators, which becomes one
+/// entry group. The token it ends at is not consumed.
 enum StretchEnd<L: Lang> {
-    Separator {
-        separator: Separator,
-        span: SourceSpan<L::SourceOrigin>,
-        after: StreamPosition<L>,
-    },
+    EntrySeparator { span: SourceSpan<L::SourceOrigin>, after: StreamPosition<L> },
     List(ListEnd<L>),
 }
 
-#[derive(Clone, Copy)]
-enum Separator {
-    Entry,
-    /// With its character, which a list need not have.
-    KeyValue(char),
+/// What the content loop reads from the beginning of a stretch up to the next separator of
+/// either kind.
+struct KeyRun<L: Lang> {
+    nodes: Vec<BuildId>,
+    /// The specials that begin with a separator ([`SeparatorReadAsSpecials`]).
+    hidden_separators: Vec<HiddenSeparator<L>>,
+    end: KeyRunEnd<L>,
+}
+
+/// How a [`KeyRun`] ends. The token it ends at is not consumed.
+enum KeyRunEnd<L: Lang> {
+    KeyValueSeparator(KeyValueSeparator<L>),
+    Stretch(StretchEnd<L>),
+}
+
+struct KeyValueSeparator<L: Lang> {
+    separator: char,
+    span: SourceSpan<L::SourceOrigin>,
+    after: StreamPosition<L>,
 }
 
 impl<L: LangHasGroups> ConstructParser<L> for KeyValsListParser<'_, L>
@@ -1143,14 +1195,14 @@ where
     ArgumentExt<L>: Default,
     L::InvocationSyntax: FromInvocation<L>,
 {
-    type Output = KeyValsGroup;
+    type Output = BuildId;
 
     // The shell is `GroupParser::parse`'s, which see: the same interior state, frame and
     // unclosed-group recovery, so that a plain value is what an ordinary group is.
     fn parse(
         &mut self,
         cx: &mut ParseContext<'_, '_, L>,
-    ) -> ConstructParserResult<L, (KeyValsGroup, Option<Box<ParsingStateDelta<L>>>)> {
+    ) -> ConstructParserResult<L, (BuildId, Option<Box<ParsingStateDelta<L>>>)> {
         let interior_state = cx.group_interior_state(&self.rule)?;
         let open_span = cx.tokens.source_span_of(&self.open);
         let frame = Frame {
@@ -1189,7 +1241,9 @@ where
             Some(close_span) => node_text_content(close_span, &span),
             None => TextContent::empty(),
         };
-        let data = GroupData { group_type: Some(self.rule.group_type), open, close };
+        // The class tells the two forms apart: the group of a list has none.
+        let group_type = contents.is_plain.then_some(self.rule.group_type);
+        let data = GroupData { group_type, open, close };
         let group = cx
             .stage_node(
                 NodeKind::group(data),
@@ -1198,7 +1252,7 @@ where
                 contents.nodes,
             )
             .map_err(|error| cx.staging_error(error, span))?;
-        Ok((KeyValsGroup { group, is_plain: contents.is_plain }, None))
+        Ok((group, None))
     }
 }
 
@@ -1208,50 +1262,44 @@ where
     L::InvocationSyntax: FromInvocation<L>,
 {
     /// The interior loop, one stretch per turn. `cx.state` is the interior state, and every
-    /// stretch and every value starts from it.
-    ///
-    /// Each turn consumes a separator or ends the list. After a value, the reader stands at
-    /// the start of the token that follows it, so the next turn reads an empty stretch,
-    /// makes no entry of it, and treats the separator or the end like any other. Where the
-    /// recovery after a value has already found that token, the next turn starts from its
-    /// answer: a state effect in the recovered content may have changed how the token reads.
+    /// key and every value starts from it.
     fn parse_contents(
         &mut self,
         cx: &mut ParseContext<'_, '_, L>,
     ) -> ConstructParserResult<L, ListContents<L>> {
-        let mut nodes = Vec::new();
+        let mut entries = Vec::new();
         let mut is_first = true;
-        let mut found_end = None;
         loop {
             let begin = cx.tokens.position_here();
-            let stretch = match found_end.take() {
-                Some(end) => Stretch { nodes: Vec::new(), hidden_separators: Vec::new(), end },
-                None => self.read_stretch(cx)?,
-            };
-            let end = match stretch.end {
+            let run = self.read_key_run(cx)?;
+            let run_end = match run.end {
                 // No separator in the whole argument: a plain value, left as read.
-                StretchEnd::List(end) if is_first && self.list.plain_form.is_some() => {
-                    return Ok(ListContents { nodes: stretch.nodes, is_plain: true, end });
+                KeyRunEnd::Stretch(StretchEnd::List(end))
+                    if is_first && self.list.plain_form.is_some() =>
+                {
+                    return Ok(ListContents { nodes: run.nodes, is_plain: true, end });
                 }
                 end => end,
             };
             is_first = false;
             let state = Arc::clone(&cx.state);
-            warn_hidden_separators(cx, &state, stretch.hidden_separators);
+            warn_hidden_separators(cx, &state, run.hidden_separators);
+            let (nodes, end) = match run_end {
+                KeyRunEnd::KeyValueSeparator(separator) => {
+                    self.parse_entry_with_value(cx, run.nodes, &begin, separator)?
+                }
+                KeyRunEnd::Stretch(end) => (self.stage_bare_key(cx, run.nodes, &begin)?, end),
+            };
             match end {
-                StretchEnd::Separator { separator: Separator::Entry, span, after } => {
-                    self.stage_bare_key(cx, &mut nodes, stretch.nodes, &begin)?;
-                    nodes.push(stage_separator(cx, self.list.syntax.entry_separator, span)?);
+                StretchEnd::EntrySeparator { span, after } => {
+                    entries.push(self.stage_separated_entry(cx, nodes, &begin, &span, &after)?);
                     cx.tokens.move_to_position(&after);
                 }
-                StretchEnd::Separator { separator: Separator::KeyValue(c), span, after } => {
-                    found_end = self.parse_entry_with_value(
-                        cx, &mut nodes, stretch.nodes, &begin, (c, span), &after,
-                    )?;
-                }
                 StretchEnd::List(end) => {
-                    self.stage_bare_key(cx, &mut nodes, stretch.nodes, &begin)?;
-                    return Ok(ListContents { nodes, is_plain: false, end });
+                    if !nodes.is_empty() {
+                        entries.push(stage_wrapper(cx, nodes, &begin, &cx.tokens.position_here())?);
+                    }
+                    return Ok(ListContents { nodes: entries, is_plain: false, end });
                 }
             }
         }
@@ -1259,21 +1307,20 @@ where
 
     /// Runs the content loop up to the next separator at the top level or to the end of the
     /// list.
-    fn read_stretch(
+    fn read_key_run(
         &self,
         cx: &mut ParseContext<'_, '_, L>,
-    ) -> ConstructParserResult<L, Stretch<L>> {
+    ) -> ConstructParserResult<L, KeyRun<L>> {
         let entry_separator = self.list.syntax.entry_separator;
         let key_value_separator = self.list.syntax.key_value_separator;
-        let found = Cell::new(None);
+        // The separator that ended the run, and the position past it.
+        let found = RefCell::new(None);
         let hidden_separators = RefCell::new(Vec::new());
         let stop = |token: &Token<L>, reader: &dyn TokenReader<'_, L>| {
             match reader.token_kind(token) {
-                TokenKind::Char(c) if c == entry_separator => {
-                    found.set(Some(Separator::Entry));
-                }
-                TokenKind::Char(c) if Some(c) == key_value_separator => {
-                    found.set(Some(Separator::KeyValue(c)));
+                TokenKind::Char(c) if c == entry_separator || Some(c) == key_value_separator => {
+                    let end = reader.position_at(token, TokenEdge::EndPastPostSpace);
+                    found.replace(Some((c, end)));
                 }
                 _ => {
                     let separators = [Some(entry_separator), key_value_separator];
@@ -1284,34 +1331,51 @@ where
                     );
                 }
             }
-            Ok(found.get().is_some())
+            Ok(found.borrow().is_some())
         };
         let state = Arc::clone(&cx.state);
         let stop = StopSpec::at_token(TokenStopKind::Predicate(&stop), false);
         let outcome = run_nodes(cx, state, stop, ChildStateSpec::inherit())?;
-        let end = self.stretch_end(cx, outcome.stop, &outcome.state, found.get())?;
-        Ok(Stretch {
+        let end = match (outcome.stop, found.into_inner()) {
+            (StopCause::TokenCondition { span, after }, Some((separator, end)))
+                if Some(separator) == key_value_separator && after == end =>
+            {
+                KeyRunEnd::KeyValueSeparator(KeyValueSeparator { separator, span, after })
+            }
+            (stop, found) => {
+                let separator_end = found.map(|(_, end)| end);
+                let end = self.stretch_end(cx, stop, &outcome.state, separator_end)?;
+                KeyRunEnd::Stretch(end)
+            }
+        };
+        Ok(KeyRun {
             nodes: outcome.nodes,
             hidden_separators: hidden_separators.into_inner(),
             end,
         })
     }
 
-    /// How a content run at the top level of the list ended, from the outcome of
-    /// [`run_nodes`]. `found` is the separator that the run's stop condition matched, and
-    /// `state` the state the run ended under.
+    /// Where a content run at the top level of the list ended the stretch, from the outcome of
+    /// [`run_nodes`]. `state` is the state the run ended under, and `separator_end` the
+    /// position past the separator that the run's stop condition matched, if it matched one.
+    ///
+    /// A stop cause that names another position is refused. The list is read on from there: a
+    /// position that is not past the separator would make the list parser read the same
+    /// separator forever.
     fn stretch_end(
         &self,
         cx: &ParseContext<'_, '_, L>,
         stop: StopCause<L>,
         state: &ParsingState<L>,
-        found: Option<Separator>,
+        separator_end: Option<StreamPosition<L>>,
     ) -> ConstructParserResult<L, StretchEnd<L>> {
         Ok(match stop {
-            StopCause::TokenCondition { span, after } => match found {
-                Some(separator) => StretchEnd::Separator { separator, span, after },
-                None => return Err(invalid_stop_cause(cx, "TokenCondition")),
-            },
+            StopCause::TokenCondition { span, after } if separator_end.as_ref() == Some(&after) => {
+                StretchEnd::EntrySeparator { span, after }
+            }
+            StopCause::TokenCondition { .. } => {
+                return Err(invalid_stop_cause(cx, "TokenCondition"));
+            }
             StopCause::UnexpectedGroupClose { span, after } => {
                 // The test of the group parser's stop condition: the delimiter and its
                 // class, under the state that read it.
@@ -1328,90 +1392,94 @@ where
         })
     }
 
-    /// Stages the entry of a key without a value from a whole stretch, and appends it to
-    /// the list's `nodes` with the noise around it. A stretch of noise alone makes no entry.
-    /// The reader stands at the token that ended the stretch, and `begin` is where the
-    /// stretch began.
+    /// Stages the group of a stretch that an entry separator ends, with the separator as its
+    /// closing delimiter. `separator_span` and `after` are the span and the end of the
+    /// separator, which is not consumed yet.
+    fn stage_separated_entry(
+        &self,
+        cx: &mut ParseContext<'_, '_, L>,
+        nodes: Vec<BuildId>,
+        begin: &StreamPosition<L>,
+        separator_span: &SourceSpan<L::SourceOrigin>,
+        after: &StreamPosition<L>,
+    ) -> ConstructParserResult<L, BuildId> {
+        let span = cx.source_span_within(begin, after)?;
+        let separator = self.list.syntax.entry_separator;
+        let close = separator_content::<L>(separator, separator_span, &span);
+        stage_classless_group(cx, close, span, nodes)
+    }
+
+    /// The nodes of a stretch without a key-value separator: the key as a group, with the
+    /// noise around it. A stretch of noise alone has no key. The reader stands at the token
+    /// that ended the stretch, and `begin` is where the stretch began.
     fn stage_bare_key(
         &self,
         cx: &mut ParseContext<'_, '_, L>,
-        nodes: &mut Vec<BuildId>,
-        stretch: Vec<BuildId>,
+        run: Vec<BuildId>,
         begin: &StreamPosition<L>,
-    ) -> ConstructParserResult<L, ()> {
-        if stretch.iter().all(|id| is_noise(cx, *id)) {
-            nodes.extend(stretch);
-            return Ok(());
+    ) -> ConstructParserResult<L, Vec<BuildId>> {
+        if run.iter().all(|id| is_noise(cx, *id)) {
+            return Ok(run);
         }
-        let run = self.split_key(cx, stretch)?;
+        let run = self.split_key(cx, run)?;
         let end = cx.tokens.position_here();
         let key = self.stage_key(cx, run.core, begin, &end)?;
-        nodes.extend(run.leading);
-        nodes.push(stage_wrapper(cx, vec![key.group], begin, &end)?);
+        let mut nodes = run.leading;
+        nodes.push(key.group);
         nodes.extend(run.trailing);
-        Ok(())
+        Ok(nodes)
     }
 
-    /// Stages the entry of a key that a key-value separator follows, and appends it to the
-    /// list's `nodes` with the noise around it. `separator` is the character and the span of
-    /// the key-value separator, which is not consumed yet. Leaves the reader at the start of
-    /// the token that follows the entry, and returns what the recovery after misplaced
-    /// content found this token to be.
+    /// The nodes of a stretch whose key, the nodes of `run`, ends at the key-value separator
+    /// `separator`, which is not consumed yet; and how the stretch ends. Leaves the reader at
+    /// the start of the token that ends it.
+    ///
+    /// Where the recovery after misplaced content finds the end, this answer stands, and the
+    /// token is not read again: a state effect in the recovered content may have changed how
+    /// it reads.
     fn parse_entry_with_value(
         &mut self,
         cx: &mut ParseContext<'_, '_, L>,
-        nodes: &mut Vec<BuildId>,
-        stretch: Vec<BuildId>,
+        run: Vec<BuildId>,
         begin: &StreamPosition<L>,
-        (separator, separator_span): (char, SourceSpan<L::SourceOrigin>),
-        after_separator: &StreamPosition<L>,
-    ) -> ConstructParserResult<L, Option<StretchEnd<L>>> {
-        let run = self.split_key(cx, stretch)?;
+        separator: KeyValueSeparator<L>,
+    ) -> ConstructParserResult<L, (Vec<BuildId>, StretchEnd<L>)> {
+        let run = self.split_key(cx, run)?;
         let key_end = cx.tokens.position_here();
         // An empty key stands right before its separator, past the noise trimmed off it.
-        let begin = if run.core.is_empty() { key_end.clone() } else { begin.clone() };
-        nodes.extend(run.leading);
-        let key = self.stage_key(cx, run.core, &begin, &key_end)?;
-        let mut entry = vec![key.group];
-        entry.extend(run.trailing);
-        entry.push(stage_separator(cx, separator, separator_span)?);
-        cx.tokens.move_to_position(after_separator);
+        let key_begin = if run.core.is_empty() { &key_end } else { begin };
+        let key = self.stage_key(cx, run.core, key_begin, &key_end)?;
+        let mut nodes = run.leading;
+        nodes.push(key.group);
+        nodes.push(self.parse_value(cx, &key, run.trailing, separator)?);
 
-        entry.push(self.parse_value(cx, &key)?);
-        let mut entry_end = cx.tokens.position_here();
-        let mut noise = Vec::new();
-        let mut found_end = None;
-        if let Err(at) = self.scan_after_value(cx, &mut noise)? {
+        if let Err(at) = self.scan_after_value(cx, &mut nodes)? {
             // The key's text where it has one: what a key without text holds is what was
             // written.
             let name = key.text.unwrap_or_else(|| String::from(key.span.content()));
             cx.recover(UnexpectedContentAfterValue::new(name), at)?;
-            entry.append(&mut noise);
-            let (misplaced, end) = self.read_to_entry_separator(cx)?;
-            entry.extend(misplaced);
-            found_end = Some(end);
-            entry_end = cx.tokens.position_here();
         }
-        nodes.push(stage_wrapper(cx, entry, &begin, &entry_end)?);
-        nodes.append(&mut noise);
-        Ok(found_end)
+        // Without misplaced content, this run is empty and answers how the stretch ends.
+        let (misplaced, end) = self.read_to_entry_separator(cx)?;
+        nodes.extend(misplaced);
+        Ok((nodes, end))
     }
 
-    /// A stretch as a key, with the noise at its ends split off if the list trims keys.
+    /// A key run as a key, with the noise at its ends split off if the list trims keys.
     fn split_key(
         &self,
         cx: &mut ParseContext<'_, '_, L>,
-        stretch: Vec<BuildId>,
+        run: Vec<BuildId>,
     ) -> ConstructParserResult<L, TrimmedRun> {
         if self.list.syntax.trim_key_whitespace {
-            trim_run(cx, stretch)
+            trim_run(cx, run)
         } else {
-            Ok(TrimmedRun { leading: Vec::new(), core: stretch, trailing: Vec::new() })
+            Ok(TrimmedRun { leading: Vec::new(), core: run, trailing: Vec::new() })
         }
     }
 
     /// Stages the group of a key, and checks the key if the list restricts it to plain
-    /// characters. `begin` and `end` delimit the stretch it was read from.
+    /// characters. `begin` and `end` delimit where it was read.
     fn stage_key(
         &self,
         cx: &mut ParseContext<'_, '_, L>,
@@ -1437,7 +1505,12 @@ where
 
     /// Runs the argument parser of the key's value right after the key-value separator, as
     /// [`parse_declared_arguments`](super::parse_declared_arguments) runs an argument
-    /// parser, and stages the value node.
+    /// parser, and stages the value node. `noise` stands between the key and `separator`,
+    /// which is not consumed yet. Both belong to the region of the argument, before the nodes
+    /// that the value parser returns.
+    ///
+    /// Where the language does not obey span tiling, the span of the node begins at the
+    /// separator, because the position before `noise` is not known here.
     ///
     /// The arguments owner stays the callable whose argument the list is: the value specs
     /// belong to it ([§dd-dr:standalone-arguments]).
@@ -1445,7 +1518,14 @@ where
         &mut self,
         cx: &mut ParseContext<'_, '_, L>,
         key: &Key<L>,
+        noise: Vec<BuildId>,
+        separator: KeyValueSeparator<L>,
     ) -> ConstructParserResult<L, BuildId> {
+        let begin = cx.tokens.position_here();
+        let mut children = noise;
+        children.push(stage_separator(cx, separator.separator, separator.span)?);
+        cx.tokens.move_to_position(&separator.after);
+
         let value_spec = key
             .text
             .as_deref()
@@ -1457,7 +1537,6 @@ where
             None => Arc::clone(&cx.state),
         };
         let list_state = Arc::clone(&cx.state);
-        let begin = cx.tokens.position_here();
         let frame = Frame {
             title: FrameTitle::Quoted { label: "value of key", name: key.span.clone() },
             span: cx.here(),
@@ -1474,18 +1553,26 @@ where
             })
         })?;
 
-        let (children, argument) = match parsed {
+        let offset = children.len() as u32;
+        let (content, ext) = match parsed {
             Some(region) => {
-                let count = region.nodes.len() as u32;
-                let argument = ParsedArgument::provided(
-                    Arc::clone(&value_spec),
-                    ChildRegion::new(0..count, region.content),
-                    region.ext,
-                );
-                (region.nodes, argument)
+                children.extend(region.nodes);
+                let content = match region.content {
+                    // Saturated, a range beyond the region stays beyond it, and the tree
+                    // builder reports it.
+                    ContentNodes::InRegion(range) => ContentNodes::InRegion(
+                        range.start.saturating_add(offset)..range.end.saturating_add(offset),
+                    ),
+                    content => content,
+                };
+                (content, region.ext)
             }
-            None => (Vec::new(), ParsedArgument::absent(Arc::clone(&value_spec))),
+            // An absent argument has no region, and the separator must be in one: the
+            // argument is recorded as provided, without content.
+            None => (ContentNodes::InRegion(offset..offset), Default::default()),
         };
+        let region = ChildRegion::new(0..children.len() as u32, content);
+        let argument = ParsedArgument::provided(Arc::clone(&value_spec), region, ext);
         let Some(form) = &self.list.standalone_arguments_form else {
             unreachable!("a list with a key-value separator and no form does not run")
         };
@@ -1497,8 +1584,7 @@ where
             slots: ParsedSlots::empty(),
             invocation_syntax: form.invocation_syntax.clone(),
         });
-        let end = if children.is_empty() { begin.clone() } else { cx.tokens.position_here() };
-        let span = wrapper_span(cx, &children, &begin, &end)?;
+        let span = wrapper_span(cx, &children, &begin, &cx.tokens.position_here())?;
         cx.stage_node(kind, span.clone(), Arc::clone(&cx.state), children)
             .map_err(|error| cx.staging_error(error, span))
     }
@@ -1574,23 +1660,32 @@ where
         Ok(Ok(()))
     }
 
-    /// Recovery after [`UnexpectedContentAfterValue`]: the nodes up to the next entry
-    /// separator or the end of the list, and which of the two it is. A key-value separator is
-    /// content here. Specials that hide a separator get no warning in this run: the content is
-    /// already reported, and [`scan_after_value`](Self::scan_after_value) has looked at the
-    /// first token.
+    /// Reads the rest of a stretch after its value: the nodes up to the next entry separator
+    /// or the end of the list, and which of the two it is. There are nodes only in the
+    /// recovery after [`UnexpectedContentAfterValue`].
+    ///
+    /// A key-value separator is content here. Specials that hide a separator get no warning
+    /// in this run: the content is already reported, and
+    /// [`scan_after_value`](Self::scan_after_value) has looked at the first token.
     fn read_to_entry_separator(
         &self,
         cx: &mut ParseContext<'_, '_, L>,
     ) -> ConstructParserResult<L, (Vec<BuildId>, StretchEnd<L>)> {
         let entry_separator = self.list.syntax.entry_separator;
+        // The position past the separator that ended the run.
+        let found = RefCell::new(None);
         let stop = |token: &Token<L>, reader: &dyn TokenReader<'_, L>| {
-            Ok(matches!(reader.token_kind(token), TokenKind::Char(c) if c == entry_separator))
+            let is_separator =
+                matches!(reader.token_kind(token), TokenKind::Char(c) if c == entry_separator);
+            if is_separator {
+                found.replace(Some(reader.position_at(token, TokenEdge::EndPastPostSpace)));
+            }
+            Ok(is_separator)
         };
         let state = Arc::clone(&cx.state);
         let stop = StopSpec::at_token(TokenStopKind::Predicate(&stop), false);
         let outcome = run_nodes(cx, state, stop, ChildStateSpec::inherit())?;
-        let end = self.stretch_end(cx, outcome.stop, &outcome.state, Some(Separator::Entry))?;
+        let end = self.stretch_end(cx, outcome.stop, &outcome.state, found.into_inner())?;
         Ok((outcome.nodes, end))
     }
 }
@@ -1864,11 +1959,11 @@ fn temporary_rules_delta<L: LangHasGroups>(rules: Vec<Arc<GroupRule<L>>>) -> Par
     })
 }
 
-/// The group whose children are the content of a plain value that is the staged `group`: its
+/// The group whose children are the content of the argument that is the staged `group`: its
 /// lone child group of class `unwrap_lone_group`, or `group` itself. This is the rule of
 /// `OptionalGroupArgumentParser`. Answers `group` for an unknown id, as
 /// [`staged_child_count`] answers zero.
-fn plain_content_parent<L: Lang>(
+fn content_parent<L: Lang>(
     cx: &ParseContext<'_, '_, L>,
     group: BuildId,
     unwrap_lone_group: Option<L::GroupTypeId>,
@@ -1973,7 +2068,8 @@ fn invalid_stop_cause<L: Lang>(
         format!(
             "Invalid stop cause ‘{cause}’ returned by the nodes parser from \
              ‘ParseDriver::make_nodes_parser’: a nodes parser may stop at a condition only \
-             if its stop specification sets one that matches"
+             if its stop specification sets one that matches, and must then return the \
+             position past the matched token"
         ),
         cx.here(),
     )
@@ -2179,16 +2275,25 @@ fn stage_separator<L: Lang>(
     separator: char,
     span: SourceSpan<L::SourceOrigin>,
 ) -> ConstructParserResult<L, BuildId> {
-    // Only span tiling makes a token's span spell its character; see `push_token_text`.
-    let content = match L::OBEYS_SPAN_TILING {
-        true => TextContent::Spanned(span.span()),
-        false => TextContent::Owned(String::from(separator).into()),
-    };
-    stage(cx, NodeKind::chars(content), span)
+    stage(cx, NodeKind::chars(separator_content::<L>(separator, &span, &span)), span)
 }
 
-/// Stages an entry or a key: a group without a class and with empty delimiters over
-/// `children`. `begin` and `end` delimit where the children were read ([`wrapper_span`]).
+/// The text of the separator token at `span`, as data of a node that spans `node_span`.
+fn separator_content<L: Lang>(
+    separator: char,
+    span: &SourceSpan<L::SourceOrigin>,
+    node_span: &SourceSpan<L::SourceOrigin>,
+) -> TextContent {
+    // Only span tiling makes a token's span spell its character; see `push_token_text`.
+    match L::OBEYS_SPAN_TILING {
+        true => node_text_content(span, node_span),
+        false => TextContent::Owned(String::from(separator).into()),
+    }
+}
+
+/// Stages a key, or an entry that no separator ends: a group without a class and with empty
+/// delimiters over `children`. `begin` and `end` delimit where the children were read
+/// ([`wrapper_span`]).
 fn stage_wrapper<L: Lang>(
     cx: &mut ParseContext<'_, '_, L>,
     children: Vec<BuildId>,
@@ -2196,7 +2301,17 @@ fn stage_wrapper<L: Lang>(
     end: &StreamPosition<L>,
 ) -> ConstructParserResult<L, BuildId> {
     let span = wrapper_span(cx, &children, begin, end)?;
-    let data = GroupData::untyped(TextContent::empty(), TextContent::empty());
+    stage_classless_group(cx, TextContent::empty(), span, children)
+}
+
+/// Stages a group without a class and with an empty opening delimiter.
+fn stage_classless_group<L: Lang>(
+    cx: &mut ParseContext<'_, '_, L>,
+    close: TextContent,
+    span: SourceSpan<L::SourceOrigin>,
+    children: Vec<BuildId>,
+) -> ConstructParserResult<L, BuildId> {
+    let data = GroupData::untyped(TextContent::empty(), close);
     cx.stage_node(NodeKind::group(data), span.clone(), Arc::clone(&cx.state), children)
         .map_err(|error| cx.staging_error(error, span))
 }

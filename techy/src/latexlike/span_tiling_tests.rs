@@ -26,7 +26,7 @@ use crate::constructs::{
     KeyValsSyntax, KeyValsValueGroup, NodesParser, ParseContext, StopSpec,
     UnexpectedContentAfterValue,
 };
-use crate::engine::{ParseResult, ParserSession};
+use crate::engine::{Language, ParseResult, ParserSession};
 use crate::error::{DiagnosticInfo, ParseError, Recovery};
 use crate::extract::{content_as_chars, keyvals_argument, KeyValsArgument};
 use crate::node::{NodeKind, NodeRef};
@@ -37,10 +37,10 @@ use crate::spec::ArgumentSpec;
 use crate::state::{Lang, ParsingState};
 use crate::token::ScriptedReader;
 
-use super::test_support::RelaxedScriptedLatexlike;
+use super::test_support::{RelaxedLatexlike, RelaxedScriptedLatexlike};
 use super::{
     check_latexlike_tree_invariants, source_recomposer, standalone_arguments_form, CallableType,
-    GroupType, LatexlikeDriver, MacroSpec,
+    GroupType, Latexlike, LatexlikeDriver, MacroSpec,
 };
 
 /// A primary source.
@@ -402,18 +402,21 @@ fn an_input_reference_that_is_not_plain_characters_is_an_invalid_reference_argum
 
 // --- a key-value list across seams ---------------------------------------------------------
 
-/// `\kv` with a mandatory key-value list in braces.
-fn keyvals_package() -> Package<RelaxedScriptedLatexlike> {
-    let syntax = KeyValsSyntax::new(KeyValsValueGroup::Class(GroupType::Content));
-    let list = KeyValsArgumentParser::new(GroupType::Content, syntax)
-        .with_standalone_arguments_form(standalone_arguments_form());
-    let mut package = Package::new("relaxed-scripted-keyvals");
-    package.insert(
-        CallableType::Macro,
-        "kv",
-        Arc::new(MacroSpec::new(alloc::vec![Arc::new(ArgumentSpec::new(list, "list"))])),
-    );
-    package
+/// The package that declares `\kv` with a mandatory key-value list in braces, for one member
+/// of the latexlike family.
+macro_rules! keyvals_package {
+    ($language:ty) => {{
+        let syntax = KeyValsSyntax::new(KeyValsValueGroup::Class(GroupType::Content));
+        let list = KeyValsArgumentParser::new(GroupType::Content, syntax)
+            .with_standalone_arguments_form(standalone_arguments_form());
+        let mut package: Package<$language> = Package::new("keyvals");
+        package.insert(
+            CallableType::Macro,
+            "kv",
+            Arc::new(MacroSpec::new(alloc::vec![Arc::new(ArgumentSpec::new(list, "list"))])),
+        );
+        package
+    }};
 }
 
 #[test]
@@ -422,7 +425,7 @@ fn a_keyvals_list_across_seams_is_reemitted_as_stored() {
     // `\kv{ ke` + `y` + ` =` + ` a` + ` b ,` + `z` + `={q}` + ` !}`.
     let a = source(r"\kv{ ke = b ,={q}");
     let b = source("y a z !}");
-    let state = seed(keyvals_package());
+    let state = seed(keyvals_package!(RelaxedScriptedLatexlike));
     let segments = [
         (&a, 0..7), (&b, 0..1), (&a, 7..9), (&b, 1..3), (&a, 9..13), (&b, 4..5), (&a, 13..17),
         (&b, 5..8),
@@ -432,25 +435,35 @@ fn a_keyvals_list_across_seams_is_reemitted_as_stored() {
     assert!(run_script(&state, &segments, Recovery::Strict).is_err());
 
     let kv = result.tree.root().child(0).expect("the list's callable");
-    let content = kv.argument_content_nodes(0).expect("the argument is provided");
-    let list = content.get(0).expect("the list node");
+    let list = kv.child(0).expect("the list node");
+    assert_eq!(kv.argument_content_nodes(0).expect("the argument is provided").len(), 2);
+    assert_eq!(list.group_type(), None);
+    assert_eq!(list.group_delimiters(), Some(("{", "}")));
     let texts = |node: NodeRef<'_, RelaxedScriptedLatexlike>| -> Vec<Option<String>> {
         node.children().iter().map(|n| n.chars().map(String::from)).collect()
     };
     let chars = |text: &str| Some(String::from(text));
     // The whitespace cut off the key `key` and off the value `a b` is a node of its own.
-    assert_eq!(texts(list), [chars(" "), None, chars(","), None]);
-    let entry = list.child(1).expect("the first entry");
-    assert_eq!(texts(entry), [None, chars(" "), chars("="), None]);
-    assert_eq!(texts(entry.child(0).expect("the key")), [chars("key")]);
-    let value = entry.child(3).expect("the value");
-    assert_eq!(texts(value), [chars(" "), chars("a b"), chars(" ")]);
+    let entry = list.child(0).expect("the first entry");
+    assert_eq!(entry.group_delimiters(), Some(("", ",")));
+    // The separators are recorded as text of their own, not as a place in one of the sources.
+    let close = &entry.group().expect("an entry is a group").close;
+    assert!(matches!(close, TextContent::Owned(_)), "{close:?}");
+    assert_eq!(texts(entry), [chars(" "), None, None]);
+    assert_eq!(texts(entry.child(1).expect("the key")), [chars("key")]);
+    let value = entry.child(2).expect("the value");
+    assert_eq!(
+        texts(value),
+        [chars(" "), chars("="), chars(" "), chars("a b"), chars(" ")]
+    );
     let value_content = value.argument_content_nodes(0).expect("the value is provided");
     assert_eq!(value_content.len(), 1);
     assert_eq!(value_content.get(0).and_then(|node| node.chars()), Some("a b"));
 
-    let entry = list.child(3).expect("the second entry");
-    assert_eq!(texts(entry), [None, chars("="), None, chars(" !")]);
+    let entry = list.child(1).expect("the second entry");
+    assert_eq!(entry.group_delimiters(), Some(("", "")));
+    assert_eq!(texts(entry), [None, None, chars(" !")]);
+    assert_eq!(texts(entry.child(1).expect("the value")), [chars("="), None]);
     assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
     let diagnostic = result.diagnostics.iter().next().expect("the diagnostic");
     assert!(diagnostic.data().is::<UnexpectedContentAfterValue>());
@@ -466,4 +479,81 @@ fn a_keyvals_list_across_seams_is_reemitted_as_stored() {
         let nodes = value.content().expect("the value is provided");
         assert_eq!(content_as_chars(nodes).as_deref(), Ok(content), "{key}");
     }
+}
+
+/// A tree as text, with the class and the delimiters of every group and the content of every
+/// argument. It says nothing of spans.
+fn structure<L: Lang>(node: NodeRef<'_, L>) -> String {
+    let children: Vec<String> = node.children().iter().map(structure).collect();
+    let content = node.argument_content_nodes(0).map(|content| {
+        content.iter().map(structure).collect::<Vec<_>>().join(" ")
+    });
+    let children = children.join(" ");
+    match node.kind() {
+        NodeKind::Chars { .. } => alloc::format!("{:?}", node.chars()),
+        NodeKind::Group(data) => {
+            alloc::format!("{:?}{:?}({children})", data.group_type, node.group_delimiters())
+        }
+        NodeKind::Callable(data) => {
+            alloc::format!("{:?}<{children}>{content:?}", data.name)
+        }
+        _ => alloc::format!("{}({children})", node.summary()),
+    }
+}
+
+/// A language without span tiling records the same structure as the preset, from the same
+/// source, and its separators as text of their own.
+#[test]
+fn a_keyvals_list_has_the_same_structure_without_span_tiling() {
+    const PIECES: [&str; 14] = [
+        ",", ",", "=", "=", " ", "\n", "%c\n", "a", "é", "\u{a0}", "{a,b=}", "{}", r"\kv{x= y ,}",
+        r"\kv{",
+    ];
+    macro_rules! language {
+        ($language:ty) => {{
+            let packages = [keyvals_package!($language)];
+            let seed = ParsingState::lang_initial_with_packages(packages).expect("seed state");
+            Language::<$language>::new(LatexlikeDriver::new(Recovery::Tolerant), seed)
+        }};
+    }
+    let (tiled, untiled) = (language!(Latexlike), language!(RelaxedLatexlike));
+    let mut random = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut below = |n: usize| {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        (random >> 16) as usize % n
+    };
+    let mut separators = 0;
+    for _ in 0..1000 {
+        let body: String = (0..below(10)).map(|_| PIECES[below(PIECES.len())]).collect();
+        let input = alloc::format!(r"\kv{{{body}}}");
+        let expected = tiled.parse(&*input).expect("a tolerant parse");
+        let result = untiled.parse(&*input).expect("a tolerant parse");
+        crate::node::validate_tree(&result.tree).expect("the all-trees law holds");
+        assert_eq!(structure(result.tree.root()), structure(expected.tree.root()), "{input:?}");
+        let text: String = TreeRecomposer::new(&mut source_recomposer())
+            .recompose(&result.tree, ())
+            .expect("the preset re-emits the tree");
+        assert_eq!(text, input);
+        let found: Vec<_> = result.diagnostics.iter().map(|d| d.to_string()).collect();
+        let expected: Vec<_> = expected.diagnostics.iter().map(|d| d.to_string()).collect();
+        assert_eq!(found, expected, "{input:?}");
+        for node in result.tree.root().descendants() {
+            // The closing delimiter of an entry, and the key-value separator of a value.
+            let separator = match node.kind() {
+                NodeKind::Group(data) if node.group_delimiters() == Some(("", ",")) => &data.close,
+                NodeKind::Chars { content }
+                    if node.chars() == Some("=")
+                        && node.parent().and_then(|parent| parent.name()) == Some("") =>
+                {
+                    content
+                }
+                _ => continue,
+            };
+            assert!(matches!(separator, TextContent::Owned(_)), "{input:?}: {separator:?}");
+            separators += 1;
+        }
+    }
+    assert!(separators > 1000, "{separators}");
 }

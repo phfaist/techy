@@ -26,7 +26,7 @@ use techy::latexlike::{
 use techy::recompose::TreeRecomposer;
 use techy::serialize::{
     DeserializeError, KnownProviders, ParseResultSerialization, SerdeSession, Segment,
-    StandardTableInterning, StandardTableReading,
+    StandardTableInterning, StandardTableReading, TableId,
 };
 
 type KeyVals = KeyValsArgumentParser<Latexlike>;
@@ -123,8 +123,24 @@ fn emit(writer: &mut SerdeSession<Latexlike>, result: &Parsed) -> String {
 }
 
 fn absorb(reader: &mut SerdeSession<Latexlike>, json: &str) -> Result<Parsed, String> {
+    absorb_unless_refused(reader, json).unwrap_or_else(Err)
+}
+
+/// As [`absorb`], with a refused segment as the outer error. The inner error is that of a
+/// segment that the reader took, but whose main entry is no parse result.
+fn absorb_unless_refused(
+    reader: &mut SerdeSession<Latexlike>,
+    json: &str,
+) -> Result<Result<Parsed, String>, String> {
     let segment: Segment = serde_json::from_str(json).map_err(|e| format!("json: {e}"))?;
     let main = reader.push_segment(segment).map_err(|e| format!("{e:?}"))?;
+    Ok(main_parse_result(reader, main))
+}
+
+fn main_parse_result(
+    reader: &mut SerdeSession<Latexlike>,
+    main: Option<(TableId, u32)>,
+) -> Result<Parsed, String> {
     let (table, index) = main.ok_or("no main entry")?;
     let results = reader.standard_tables().unwrap().parse_results;
     if table != results.id() {
@@ -484,17 +500,19 @@ fn pointer(path: &[String]) -> String {
 }
 
 /// Reads `text` in a fresh session and uses whatever comes out.
-/// After a refusal, the session still reads `good`.
+/// After it refuses the segment, the session still reads `good`.
 fn read_mutant(language: &Lang, text: &str, good: &str) -> Result<(), String> {
     let mut reader = session(language);
-    let outcome = absorb(&mut reader, text);
+    let outcome = absorb_unless_refused(&mut reader, text);
+    let refused = outcome.is_err();
+    let outcome = outcome.unwrap_or_else(Err);
     if let Ok(back) = &outcome {
         validate_tree(&back.tree).unwrap_or_else(|e| panic!("an invalid tree is accepted: {e:?}\n{text}"));
         let _ = fingerprint(back.tree.root());
         let _ = all_lists(back.tree.root());
         let _ = TreeRecomposer::new(&mut source_recomposer()).recompose(&back.tree, ());
         let _ = session(language).serialize_parse_result(back);
-    } else {
+    } else if refused {
         absorb(&mut reader, good).unwrap();
     }
     outcome.map(|_| ())

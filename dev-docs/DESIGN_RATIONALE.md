@@ -6425,7 +6425,8 @@ consumer after every rewrite, and cannot give a value a parser or a state of its
 
 - **The plain form** (opt-in): the argument is a plain value exactly when it holds no
   top-level separator at all, and is then recorded exactly as
-  `OptionalGroupArgumentParser` records it. One pass decides it: the first stretch ends at
+  `OptionalGroupArgumentParser` records it; the class of its group sets it apart from a list
+  ([§dd-dr:keyvals-tree-shape]). One pass decides it: the first stretch ends at
   a separator or at the close. With the option off every stretch is a key (`[x]` is the
   key `x`).
 - **Keys are nodes** — a comma list of rich values and a template placeholder in key
@@ -6460,7 +6461,8 @@ consumer after every rewrite, and cannot give a value a parser or a state of its
   protect a separator, but not the list's `]`, because the invocation keeps all the
   temporary rules in force.
 - **Whitespace**: two flags, keys and values, on by default. A stretch that is empty or
-  holds only whitespace and comments makes no entry, except before a key-value separator,
+  holds only whitespace and comments makes no entry (its nodes stay in the tree,
+  [§dd-dr:keyvals-tree-shape]), except before a key-value separator,
   where the key is empty (if the list trims keys). Whitespace means `char::is_whitespace`,
   not the whitespace rules in force: a raw-text value state has none, so the noise scan
   around a value also skips whitespace that the state reads as characters. A paragraph
@@ -6524,48 +6526,91 @@ its own group parser must see the group of a list.
 
 Status: DECIDED (user; request of the FLM key-value build).
 
-In list form the argument's group holds entry groups, one-character separator `Chars`
-nodes, and noise. An entry is an untyped group with empty delimiters. Its first child is
-the key, always an untyped group with empty delimiters over the key's nodes; if a
-key-value separator follows, the entry also holds the noise before it, its `Chars` node,
-and the value as a standalone-arguments node ([§dd-dr:standalone-arguments]) whose one
-argument records the spec that read the value, its content designation and its ext.
-Content that is reported after the value stays behind it, in the entry. A bare key has neither
-separator node nor value node, so it differs from `key=`. The decisive reason: a callable
-appears only where an argument spec really ran — a plain comma list holds no callable, and
-a key needs no spec — while the value keeps the full argument record. The list form is
-told from the plain form by the content designation the parser records: the group's
-children for a plain value, the group node itself for a list.
+A list is recorded in groups without a class, and the reader reads only what these nodes
+record. For `\kv[a = 1, b]`:
 
-The paired reader in `extract` returns a borrowed view (entries, key nodes, key text, the
-value's record). `KeyVals` owns a copied tree, and consumers of a parsed list need the
-document's own nodes; `KeyVals` stays the result of the readers that build trees
-([§dd-dr:parity-parsers]). `keyvals_argument` is the entry point, for a value that is
-itself a key-value argument too (`keyvals_argument(value.node(), 0)`): only the content
-designation tells the forms apart, and `parsed_keyvals`, which starts from a group node,
-would misread a nested argument of the plain form. Asking for an argument that cannot exist
-is an error of its own (`ExtractError::NotACallable`, `ArgumentIndexOutOfRange`), not a
-silent `None`, which means an absent argument. Content designated as a single node is taken
-for a list, and one that is not a group is `UnexpectedContent`: no form of a key-value
-argument records it, so calling it a plain value would hide that another parser read the
-argument.
+```text
+group "[" … "]"       no class     the list
+├─ group "" … ","     no class     entry  "a = 1,"
+│  ├─ group "" … ""   no class     key:   Chars "a"
+│  └─ callable (arguments on their own)   value; region: " " "=" " " "1", content: "1"
+└─ group "" … ""      no class     entry  " b"
+   ├─ Chars " "
+   └─ group "" … ""   no class     key:   Chars "b"
+```
 
-Open: *how the reader finds the separators and tells a list from a plain value*. The user
-refused the reader's rule that takes a characters node for a separator by its content. The
-tree shape and the reader are being redesigned so that the reader reads recorded data
-only; until then the code holds the refused rule.
+The decisive reason: the reader never guesses (user). A separator is a delimiter of a
+group or part of an argument's syntax, never a node to be recognized by its text, and the
+class of the list's group tells the two forms apart.
 
-Rejected alternatives: *an entry as a specials-form callable named by its key, the value
-its argument* — each key then needs a declared callable spec, and a key cannot hold nodes;
-*an entry as a callable with a key argument and a value argument* — a spec for a key that
-no parser reads, and a callable on every item of a plain list; *a group delimited
-`('key=', '')`* — no content designation (back to unwrapping a lone group by heuristic),
-no recorded spec, no argument ext; *the key as a bare `Chars` node under the
-characters-only option* — a tolerant parse must still hold the offending nodes, and a pass
-that merges chars nodes would join key and separator; *a new node kind or a new callable
-type* — [§dd-dr:closed-core-open-payloads].
+- **The list group** has no class; in the plain form the group keeps the class of its
+  delimiter rule, as `OptionalGroupArgumentParser` records it. The content of the argument is
+  the children of a group in both forms, so a pass that replaces the content of a list
+  keeps its delimiters.
+- **Entry groups** are the only children of a list, one per stretch. The opening delimiter
+  is empty, the closing one is the entry separator, or empty for the last stretch, which
+  the end of the list closes. A stretch that a separator closes has its group even if it is
+  empty, because the separator must be recorded somewhere; the last stretch has one only if
+  it holds a node. An entry group holds its whole stretch: noise, key, value, and content
+  reported after the value.
+- **The key** is a group with empty delimiters over the key's nodes, present for an empty
+  key before a key-value separator, too. A stretch of noise alone has no key group and is
+  no entry.
+- **The value** is a standalone-arguments node ([§dd-dr:standalone-arguments]) right after
+  the key. The region of its argument starts at the end of the key: noise, the key-value
+  separator as a `Chars` node, then what the value's parser returned. The separator is thus
+  syntax of the argument outside its content, like the delimiters of a group argument. A
+  callable appears only where an argument spec really ran: a plain comma list holds none,
+  while a value keeps the full argument record (spec, content designation, ext). A bare key
+  has no value node; `key=` has one with empty content.
+- **A value parser that reports the argument as absent** gives a provided argument with
+  empty content: an absent argument has no region, and the separator must stand in one. The
+  tree does not tell this case from an empty value. (Taken as the most direct reading of the
+  shape; not ruled on by the user.)
+- **The reader** returns a borrowed view (entries, key nodes, key text, the value's
+  record). `KeyVals` owns a copied tree, and consumers of a parsed list need the document's
+  own nodes; `KeyVals` stays the result of the readers that build trees
+  ([§dd-dr:parity-parsers]). `keyvals_argument` is the entry point, for a value that is
+  itself a key-value argument too (`keyvals_argument(value.node(), 0)`). It goes by the group
+  that holds the content: with a class, a plain value; without one, a list, read by
+  `parsed_keyvals`. Content in no group is `UnexpectedContent`: no form of a key-value
+  argument records it, and calling it a plain value would hide that another parser read the
+  argument, or that a nested parser found nothing.
+- **What the reader checks**: every child of the list is an entry group, and the nodes of
+  an entry are, noise aside, a key group and then nothing or a standalone-arguments node
+  with one argument. Nodes after the value are not checked, since a tolerant parse has
+  reported them. The first node that does not fit is named by `UnexpectedContent`. Asking for
+  an argument that cannot exist is an error of its own (`ExtractError::NotACallable`,
+  `ArgumentIndexOutOfRange`), not a silent `None`, which means an absent argument.
 
-Revisit if: the two wrapper groups per entry prove costly for long lists.
+Known limit: groups without a class are also what other parsers build as structure (the
+embellishments parser), so the missing class tells the two forms of *this* parser apart and
+does not identify a list among all groups. The checks of the children catch the rest,
+except for a classless group that has no children, or only entry groups without a key: it
+reads as a list without entries.
+
+Rejected alternatives: *separators as one-character `Chars` nodes among the entries* — the
+reader must then tell a separator from other characters by its text, which is a guess
+(refused by the user: "never guess"); *whitespace inside the separator's delimiter* — a
+comment can stand in the same place and must stay a node, and one rule for all noise is
+simpler; *the key-value separator as the closing delimiter of the key group* — the noise
+that trimming leaves out of the key would sit inside the key group; *a wrapper group opened
+by the key-value separator around the value*, as the embellishments parser records a
+marker — one more group per entry; *a class of its own for the list group* — exact among
+all groups, but the class belongs to the language: a new class in every language, one more
+required setting of the parser, and a reader that must be told the class; *the form recorded
+in the content designation only, with the list group itself as the content* — the group says
+nothing about itself, and replacing the content of a list drops its delimiters; *an entry
+as a specials-form callable named by its key, the value its argument* — each key then needs a
+declared callable spec, and a key cannot hold nodes; *an entry as a callable with a key
+argument and a value argument* — a spec for a key that no parser reads, and a callable on
+every item of a plain list; *a group delimited `('key=', '')`* — no content designation (back
+to unwrapping a lone group by heuristic), no recorded spec, no argument ext; *the key as a
+bare `Chars` node under the characters-only option* — a tolerant parse must still hold the
+offending nodes; *a new node kind or a new callable type* — [§dd-dr:closed-core-open-payloads].
+
+Revisit if: a consumer must identify a list without its argument (then: a class of its own),
+or the wrapper groups prove costly for long lists.
 
 ## Generics strategy [§dd-dr:generics]
 
@@ -7556,7 +7601,9 @@ Status: DECIDED (user; request of the FLM key-value build).
 
 A parser may record arguments that follow no trigger — the value of a key — as a
 `Callable` node with an empty name whose children are exactly its argument regions; the
-tree laws already admit it. The language supplies the callable type and the syntax record
+tree laws already admit it. Syntax that belongs to such an argument, as the key-value
+separator does to a value, stands in its region outside the content
+([§dd-dr:keyvals-tree-shape]). The language supplies the callable type and the syntax record
 (latexlike family: the specials form, whose name-as-prefix pin and source re-emission
 hold trivially for an empty name; a consumer recognizes the node by its spec, as for
 paragraph-break nodes). The node's spec is `StandaloneArgumentsSpec`: created at parse

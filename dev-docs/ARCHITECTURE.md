@@ -604,15 +604,17 @@ an in-crate test utility ([§dd-arch:span-tiling], [§dd-dr:tree-validation]).
   that split content build trees, but `keyvals_argument(node, index)` finds the entries that
   `KeyValsArgumentParser` recorded ([§dd-arch:constructs]) and copies nothing. It answers
   `KeyValsArgument::Plain` (content nodes) or `KeyValsArgument::List` (a `ParsedKeyVals`),
-  told apart by the content designation. `ParsedKeyVals`, `ParsedKeyValEntry` and
-  `ParsedKeyValValue` are `Copy` wrappers over `NodeRef`s: key nodes and key text, the
-  value's argument spec, region, content and ext. A value that is itself a list is read with
-  `keyvals_argument(value.node(), 0)`; `parsed_keyvals` is the reader of a node that is
-  known to be a list group. The structure is checked from node data, never from spans, so
-  a restaged list still reads. The tree does not record the separators: a `Chars` node
-  among the entries is accepted if its non-whitespace characters are one and the same
-  character throughout the list. Comments are skipped, and any other node there that is
-  not an entry is `ExtractError::UnexpectedContent`.
+  told apart by the class of the group that holds the content: a list group has none.
+  `ParsedKeyVals`, `ParsedKeyValEntry` and `ParsedKeyValValue` are `Copy` wrappers over
+  `NodeRef`s: key nodes and key text, the value's argument spec, region, content and ext. A
+  value that is itself a key-value argument is read with
+  `keyvals_argument(value.node(), 0)`; `parsed_keyvals` reads a list from its group node. The
+  structure is checked from node data, never from spans, so a restaged list still reads, and
+  no node is taken for a separator by its text. Every child of a list must be an entry
+  group, whose nodes are, noise aside, the key group and then nothing or a
+  standalone-arguments node; what follows that node is not checked. An entry group of noise
+  alone is skipped. Anything else is `ExtractError::UnexpectedContent` at the first node that
+  does not fit.
 - Indices are `u32` behind a private newtype; the one safeguard that matters is the
   checked conversion at the single mint site.
 - **Annotations are consumer-owned** ([§dd-dr:node-annotations]): the `A` in
@@ -991,12 +993,18 @@ returns (nodes, StopCause) — the caller interprets the ending.
     obeys span tiling, owned text is never cut.
   - *Depth.* The interior runs as a private construct through `parse_construct`, as a
     group does, so the descent guard counts nested lists.
-- **The tree of a list** ([§dd-dr:keyvals-tree-shape]): the argument's group holds
-  entries, separator `Chars` nodes and noise. An entry is an untyped group with empty
-  delimiters whose first child is the key, another such group; a value follows as a
-  standalone-arguments node. The argument's content designation is the group node itself
-  for a list, and the children of a group for a plain value. The reader is
-  `extract::keyvals_argument` ([§dd-arch:nodes]).
+- **The tree of a list** ([§dd-dr:keyvals-tree-shape]): the argument's group is recorded
+  without a class, whereas the group of a plain value keeps the class of its delimiter rule.
+  Its children are entry groups and nothing else, one per stretch: groups without a class
+  and with an empty opening delimiter, closed by the entry separator, or by nothing for the
+  last stretch. An empty last stretch has no group. An entry group holds all nodes of its
+  stretch, noise included: the key, a classless group with empty delimiters, then the value
+  as a standalone-arguments node, then what was read after the value. The region of the
+  value's argument begins right after the key, so the key-value separator is a `Chars` node
+  of this region, before the content; a value parser that reports the argument as absent
+  gives a provided argument with empty content. The content designation of the argument is
+  the children of its group in both forms, so a pass that replaces the content of a list
+  keeps the delimiters. The reader is `extract::keyvals_argument` ([§dd-arch:nodes]).
 - **Arguments on their own** ([§dd-dr:standalone-arguments]) are a `Callable` node with an
   empty name, whose children are exactly its argument regions. The language supplies its
   callable type and syntax record (`StandaloneArgumentsForm`). Its spec is a

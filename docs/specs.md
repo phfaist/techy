@@ -270,7 +270,7 @@ assert_eq!(plot.argument_content_nodes(1).unwrap().source_text(), Some("data.csv
 ```
 
 [Node trees](crate::guide::node_trees#key-value-lists) describes the reading side,
-[`extract::keyvals_argument`](crate::extract::keyvals_argument).
+[`extract::keyvals_argument`](crate::extract::keyvals_argument), and the tree of a list.
 
 **The delimiters.**
 [`new`](crate::core::constructs::KeyValsArgumentParser::new) takes any group of a
@@ -323,19 +323,22 @@ as in `width=5cm`. For a key that only needs another parsing state, combine it
 with a state delta, as `formula` does above
 ([`value_parser`](crate::core::constructs::KeyValsArgumentParser::value_parser)).
 
-An entry can lack a value in three ways, and the tree keeps them apart:
+A bare key and an empty value are different, and the tree keeps them apart:
 
 | Written | Read as |
 |---|---|
 | `[draft]` | a **bare key**: the entry has no value |
-| `[draft=]` | an **empty value**, if the default value parser reads it: provided, with empty content |
-| `[mark=]`, where the parser of `mark` takes an optional argument | an **absent argument**: the entry has a value, which is not provided |
+| `[draft=]` | an **empty value**: the entry has a value, and its content is empty |
+
+A value is also empty if the key has a parser of its own and that parser finds no
+argument, for instance `[mark=]` with an optional star as the value of `mark`.
 
 **The plain form.** Some arguments take a list or simple content, like the tag in
 `\item[My tag]`. With
 [`with_plain_form`](crate::core::constructs::KeyValsArgumentParser::with_plain_form),
 an argument without a separator at its top level is a plain value, with the nodes
-inside the group as its content. The class passed to the method is the one of a
+inside the group as its content. Its group has the class of its delimiters, whereas
+the group of a list has no class. The class passed to the method is the one of a
 lone group to look through, as the code `o` does for `{…}`:
 
 | Written | with `.with_plain_form(Some(GroupType::Content))` |

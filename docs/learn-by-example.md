@@ -738,7 +738,7 @@ let Some(KeyValsArgument::List(options)) = extract::keyvals_argument(item, 0).un
 
 let mut unknown = Vec::new();
 for entry in options.iter() {
-    // `None`: a bare key, or a value whose parser reported it as absent.
+    // `None` for a bare key, which has no value.
     let content = entry.value().and_then(|value| value.content());
     match &*entry.key().unwrap() {
         // `source_text()` works as for any node of the document.
@@ -756,8 +756,8 @@ for entry in options.iter() {
         }
         // `note=`: a value, and there is nothing in it.
         "note" => assert!(content.unwrap().is_empty()),
-        // `mark=`: a value, but no star was found.
-        "mark" => assert!(!entry.value().unwrap().is_provided()),
+        // `mark=`: no star was found, so this value is empty, too.
+        "mark" => assert!(content.unwrap().is_empty()),
         // `draft`: no value at all.
         "draft" => assert!(entry.value().is_none()),
         // The nodes are the document's own, so their spans locate the problem.

@@ -158,34 +158,24 @@ fn dump_children(node: NodeRef<'_, Latexlike>) -> String {
     node.children().iter().map(dump).collect::<Vec<_>>().join(" ")
 }
 
-/// A node as text: characters as `'text'`, a comment as `%`, a group as its delimiters
-/// around its children, a group without class and delimiters (an entry or a key) as
-/// `(…)`, a callable as its name and its children in `<…>`, and a value as `=<…>`. In a
-/// value, `*` marks the nodes that are its content; `=absent` is a value whose argument is
-/// absent, and `=<…>∅` one with empty content.
+/// A node as text: characters as `'text'`, a comment as `%`, and a group as its children
+/// between its delimiters, `{…}`. A group without a class stands in `(…)` if its opening
+/// delimiter is empty: a key is `(…)`, and an entry that `,` ends is `(…),`. With an opening
+/// delimiter it has a `~` in front: a list is `~[…]`. A callable is its name and its children
+/// in `<…>`, so a value, whose name is empty, is `<…>`. In a value, `*` marks the nodes that
+/// are its content, and `<…>∅` is a value with empty content.
 fn dump(node: NodeRef<'_, Latexlike>) -> String {
     match node.kind() {
         NodeKind::Chars { .. } => format!("'{}'", node.chars().unwrap()),
         NodeKind::Comment { .. } => String::from("%"),
-        NodeKind::Group(data) if data.group_type.is_none() => {
-            assert_eq!(node.group_delimiters(), Some(("", "")));
-            format!("({})", dump_children(node))
-        }
-        NodeKind::Group(_) => {
-            let (open, close) = node.group_delimiters().unwrap();
-            format!("{open}{}{close}", dump_children(node))
-        }
+        NodeKind::Group(_) => delimited(node, &dump_children(node)),
         NodeKind::Callable(data) if data.name.is_empty() => {
             let arguments = node.arguments().unwrap();
             assert_eq!(arguments.len(), 1);
             let argument = arguments.get(0).unwrap();
             let spec = standalone_spec(node);
             assert!(Arc::ptr_eq(&spec.arguments()[0], &argument.spec));
-            if !argument.is_provided() {
-                assert_eq!(node.children().len(), 0);
-                assert!(node.span().is_empty());
-                return String::from("=absent");
-            }
+            assert!(argument.is_provided() && argument.ext.is_some());
             let content: Vec<_> = node
                 .argument_content_nodes(0)
                 .unwrap()
@@ -200,20 +190,28 @@ fn dump(node: NodeRef<'_, Latexlike>) -> String {
                         .iter()
                         .any(|inner| content.contains(&inner.id())) =>
                     {
-                        let (open, close) = child.group_delimiters().unwrap();
                         let inner: Vec<_> =
                             child.children().iter().map(|n| format!("*{}", dump(n))).collect();
-                        format!("{open}{}{close}", inner.join(" "))
+                        delimited(child, &inner.join(" "))
                     }
                     false => dump(child),
                 }
             };
             let children: Vec<_> = node.children().iter().map(mark).collect();
             let empty = if content.is_empty() { "∅" } else { "" };
-            format!("=<{}>{empty}", children.join(" "))
+            format!("<{}>{empty}", children.join(" "))
         }
         NodeKind::Callable(data) => format!("{}<{}>", data.name, dump_children(node)),
         NodeKind::List => format!("List({})", dump_children(node)),
+    }
+}
+
+/// The dump of a group around that of its children.
+fn delimited(group: NodeRef<'_, Latexlike>, children: &str) -> String {
+    match (group.group_type(), group.group_delimiters().unwrap()) {
+        (None, ("", close)) => format!("({children}){close}"),
+        (None, (open, close)) => format!("~{open}{children}{close}"),
+        (Some(_), (open, close)) => format!("{open}{children}{close}"),
     }
 }
 
@@ -224,12 +222,15 @@ fn standalone_spec<'t>(
     spec.downcast_ref().expect("a standalone-arguments spec")
 }
 
-/// The list node of the `\kv` that begins the input.
+/// The list node of the `\kv` that begins the input. Its children are the content of the
+/// argument.
 fn list_node(result: &ParseResult<Latexlike>) -> NodeRef<'_, Latexlike> {
     let kv = result.tree.root().child(0).unwrap();
-    let content = kv.argument_content_nodes(0).unwrap();
-    assert_eq!(content.len(), 1);
-    content.get(0).unwrap()
+    let list = kv.argument_nodes(0).unwrap().iter().next_back().unwrap();
+    let region = kv.arguments().unwrap().get(0).unwrap().region.as_ref().unwrap();
+    assert_eq!(region.content_parent(), list.id());
+    assert_eq!(kv.argument_content_nodes(0).unwrap().len(), list.children().len());
+    list
 }
 
 /// The value nodes of a list, in order.
@@ -284,26 +285,166 @@ fn an_argument_without_a_top_level_separator_is_a_plain_value() {
 #[test]
 fn a_top_level_separator_makes_the_argument_a_list() {
     for (input, tree) in [
-        ("[one,two]", "[(('one')) ',' (('two'))]"),
-        ("[tag=x]", "[(('tag') '=' =<*'x'>)]"),
-        ("[{a},]", "[(({'a'})) ',']"),
-        ("[,]", "[',']"),
+        ("[one,two]", "~[(('one')), (('two'))]"),
+        ("[tag=x]", "~[(('tag') <'=' *'x'>)]"),
+        ("[{a},]", "~[(({'a'})),]"),
+        ("[,]", "~[(),]"),
     ] {
         let result = check(plain, input, tree);
-        assert_eq!(dump(list_node(&result)), tree, "{input}: the content is the list node");
+        assert_eq!(dump(list_node(&result)), tree, "{input}");
     }
 }
 
 #[test]
 fn without_the_plain_form_every_argument_is_a_list() {
     for (input, tree) in [
-        ("[x]", "[(('x'))]"),
-        ("[{one,two}]", "[(({'one,two'}))]"),
-        ("[]", "[]"),
-        ("[ ]", "[' ']"),
+        ("[x]", "~[(('x'))]"),
+        ("[{one,two}]", "~[(({'one,two'}))]"),
+        ("[]", "~[]"),
+        ("[ ]", "~[(' ')]"),
     ] {
         let result = check(list, input, tree);
         assert_eq!(dump(list_node(&result)), tree, "{input}");
+    }
+}
+
+/// The whole shape of a list, for every kind of entry: the tree, and what each entry, each key
+/// and each value spans. The span of an entry includes the whitespace and comments of its part
+/// of the list and its separator, and that of a value the key-value separator.
+#[test]
+fn the_shape_of_a_list() {
+    let class = GroupType::Content;
+    let untrimmed_keys = || list_with(Syntax { trim_key_whitespace: false, ..syntax() });
+    let untrimmed_values = || list_with(Syntax { trim_value_whitespace: false, ..syntax() });
+    let keys_only = || list_with(Syntax { key_value_separator: None, ..syntax() });
+    let nested = || list().with_key("n", spec(list()));
+    let braces = || {
+        KeyVals::new(class, syntax()).with_standalone_arguments_form(standalone_arguments_form())
+    };
+    // The input, its tree, and `entry|key|value` for each child of the list, where `-` stands
+    // for no key or no value.
+    type Case<'a> = (&'a dyn Fn() -> KeyVals, &'a str, &'a str, &'a [&'a str]);
+    let cases: &[Case<'_>] = &[
+        (
+            &list,
+            "[a = 1, b]",
+            "~[(('a') <' ' '=' ' ' *'1'>), (' ' ('b'))]",
+            &["a = 1,|a| = 1", " b|b|-"],
+        ),
+        (
+            &braces,
+            "{a = 1, b}",
+            "~{(('a') <' ' '=' ' ' *'1'>), (' ' ('b'))}",
+            &["a = 1,|a| = 1", " b|b|-"],
+        ),
+        // A bare key, and a key with an empty value.
+        (&list, "[a,a=]", "~[(('a')), (('a') <'='>∅)]", &["a,|a|-", "a=|a|="]),
+        (&list, "[a = ,b]", "~[(('a') <' ' '=' ' '>∅), (('b'))]", &["a = ,|a| = ", "b|b|-"]),
+        // An empty key.
+        (&list, "[=x]", "~[(() <'=' *'x'>)]", &["=x||=x"]),
+        (&list, "[ =x,=]", "~[(' ' () <'=' *'x'>), (() <'='>∅)]", &[" =x,||=x", "=||="]),
+        // Nothing, or whitespace alone, between two separators and at the ends.
+        (&list, "[a,,b]", "~[(('a')), (), (('b'))]", &["a,|a|-", ",|-|-", "b|b|-"]),
+        (&list, "[,a]", "~[(), (('a'))]", &[",|-|-", "a|a|-"]),
+        (&list, "[a,]", "~[(('a')),]", &["a,|a|-"]),
+        (&list, "[a, ]", "~[(('a')), (' ')]", &["a,|a|-", " |-|-"]),
+        (&list, "[ ]", "~[(' ')]", &[" |-|-"]),
+        (&list, "[]", "~[]", &[]),
+        (&list, "[ ,%c\n,]", "~[(' '), (%),]", &[" ,|-|-", "%c\n,|-|-"]),
+        // Comments and whitespace at every place: before and after a bare key, before a key,
+        // around the key-value separator, and after a value.
+        (
+            &list,
+            "[ %1\n a %2\n , %3\n k %4\n = %5\n v %6\n , %7\n g %8\n = %9\n {w} %0\n ]",
+            "~[(' ' % ('a') ' ' %), (' ' % ('k') <' ' % '=' ' ' % *'v' ' ' %>), \
+             (' ' % ('g') <' ' % '=' ' ' % {*'w'}> ' ' %)]",
+            &[
+                " %1\n a %2\n ,|a|-",
+                " %3\n k %4\n = %5\n v %6\n ,|k| %4\n = %5\n v %6\n ",
+                " %7\n g %8\n = %9\n {w} %0\n |g| %8\n = %9\n {w}",
+            ],
+        ),
+        // Without trimming, the noise is part of the key or the value.
+        (
+            &untrimmed_keys,
+            "[ a , k = 1 , ,%c\n]",
+            "~[((' a ')), ((' k ') <'=' ' ' *'1' ' '>), (' '), (%)]",
+            &[" a ,| a |-", " k = 1 ,| k |= 1 ", " ,|-|-", "%c\n|-|-"],
+        ),
+        (
+            &untrimmed_values,
+            "[ a , k = 1 ,l={b}]",
+            "~[(' ' ('a') ' '), (' ' ('k') <' ' '=' *' 1 '>), (('l') <'=' {*'b'}>)]",
+            &[" a ,|a|-", " k = 1 ,|k| = 1 ", "l={b}|l|={b}"],
+        ),
+        // A value in its own delimiters.
+        (
+            &list,
+            "[a={x, y} , b = {}]",
+            "~[(('a') <'=' {*'x, y'}> ' '), (' ' ('b') <' ' '=' ' ' {}>∅)]",
+            &["a={x, y} ,|a|={x, y}", " b = {}|b| = {}"],
+        ),
+        // A list as a value: its entries are the content.
+        (
+            &nested,
+            "[n = [x=1,y] ,b]",
+            "~[(('n') <' ' '=' ' ' ~[*(('x') <'=' *'1'>), *(('y'))]> ' '), (('b'))]",
+            &["n = [x=1,y] ,|n| = [x=1,y]", "b|b|-"],
+        ),
+        (&nested, "[n=[]]", "~[(('n') <'=' ~[]>∅)]", &["n=[]|n|=[]"]),
+        // No key-value separator.
+        (
+            &keys_only,
+            "[a=1, b ,,]",
+            "~[(('a=1')), (' ' ('b') ' '), (),]",
+            &["a=1,|a=1|-", " b ,|b|-", ",|-|-"],
+        ),
+    ];
+    let with_errors: &[Case<'_>] = &[
+        // Content after a value.
+        (
+            &list,
+            "[a={x} y=z ,b]",
+            "~[(('a') <'=' {*'x'}> ' y=z '), (('b'))]",
+            &["a={x} y=z ,|a|={x}", "b|b|-"],
+        ),
+        (&list, "[a={x}{y}]", "~[(('a') <'=' {*'x'}> {'y'})]", &["a={x}{y}|a|={x}"]),
+        // A list that is not closed.
+        (
+            &list,
+            "[a=1 , b ",
+            "~[(('a') <'=' *'1' ' '>), (' ' ('b') ' ')",
+            &["a=1 ,|a|=1 ", " b |b|-"],
+        ),
+        (&list, "[a={x} ", "~[(('a') <'=' {*'x'}> ' ')", &["a={x} |a|={x}"]),
+        (&list, "[a,", "~[(('a')),", &["a,|a|-"]),
+        (&list, "[", "~[", &[]),
+    ];
+    let cases = cases.iter().map(|case| (case, false));
+    for ((parser, input, tree, spans), has_errors) in
+        cases.chain(with_errors.iter().map(|case| (case, true)))
+    {
+        let result = match has_errors {
+            false => check(parser, input, tree),
+            true => check_errors(parser, input, tree),
+        };
+        let list = list_node(&result);
+        assert!(list.group_type().is_none(), "{input}");
+        assert_eq!(list.group_delimiters().unwrap().0, &input[..1]);
+        assert_eq!(list.span().content(), *input);
+        let actual: Vec<_> = list
+            .children()
+            .iter()
+            .map(|entry| {
+                fn span<'t>(node: Option<NodeRef<'t, Latexlike>>) -> &'t str {
+                    node.map_or("-", |node| node.span_content())
+                }
+                let key = entry.children().iter().find(|node| node.is_group());
+                let value = entry.children().iter().find(|node| node.name() == Some(""));
+                format!("{}|{}|{}", entry.span().content(), span(key), span(value))
+            })
+            .collect();
+        assert_eq!(actual, *spans, "{input}");
     }
 }
 
@@ -464,14 +605,14 @@ fn a_plain_value_of_a_group_class_is_exactly_what_the_group_parser_reads() {
 
 #[test]
 fn the_list_opens_after_noise_and_is_absent_otherwise() {
-    check(list, "% c\n [a]", "% [(('a'))]");
-    check(list, "% c\n\t% c\n  [a]", "% % [(('a'))]");
+    check(list, "% c\n [a]", "% ~[(('a'))]");
+    check(list, "% c\n\t% c\n  [a]", "% % ~[(('a'))]");
     let class_form = || {
         KeyVals::new(GroupType::Content, syntax())
             .with_standalone_arguments_form(standalone_arguments_form())
     };
-    check(class_form, "{a=b, c}", "{(('a') '=' =<*'b'>) ',' ' ' (('c'))}");
-    check(class_form, "% c\n{{a}}", "% {(({'a'}))}");
+    check(class_form, "{a=b, c}", "~{(('a') <'=' *'b'>), (' ' ('c'))}");
+    check(class_form, "% c\n{{a}}", "% ~{(({'a'}))}");
 
     // Absent: nothing is consumed.
     for (parser, input) in [
@@ -501,14 +642,14 @@ fn the_list_opens_after_noise_and_is_absent_otherwise() {
 // --- keys and entries -------------------------------------------------------------------------
 
 #[test]
-fn a_bare_key_an_empty_value_and_an_absent_value_differ() {
+fn a_bare_key_has_no_value_and_a_value_reported_as_absent_is_empty() {
     let parser = || {
         list().with_key("star", spec(MarkerArgumentParser::new("*")))
     };
     check(
         parser,
         "[a,a=,star=,star=*]",
-        "[(('a')) ',' (('a') '=' =<>∅) ',' (('star') '=' =absent) ',' (('star') '=' =<*'*'>)]",
+        "~[(('a')), (('a') <'='>∅), (('star') <'='>∅), (('star') <'=' *'*'>)]",
     );
 }
 
@@ -516,16 +657,16 @@ fn a_bare_key_an_empty_value_and_an_absent_value_differ() {
 fn empty_stretches_make_no_entry_and_empty_keys_do() {
     for trim_key_whitespace in [true, false] {
         let parser = || list_with(Syntax { trim_key_whitespace, ..syntax() });
-        check(parser, "[a,,b]", "[(('a')) ',' ',' (('b'))]");
-        check(parser, "[a,b,]", "[(('a')) ',' (('b')) ',']");
-        check(parser, "[a, ,b, ]", "[(('a')) ',' ' ' ',' (('b')) ',' ' ']");
-        check(parser, "[a,% c\n,b]", "[(('a')) ',' % ',' (('b'))]");
-        check(parser, "[=v]", "[(() '=' =<*'v'>)]");
-        check(parser, "[a,=]", "[(('a')) ',' (() '=' =<>∅)]");
+        check(parser, "[a,,b]", "~[(('a')), (), (('b'))]");
+        check(parser, "[a,b,]", "~[(('a')), (('b')),]");
+        check(parser, "[a, ,b, ]", "~[(('a')), (' '), (('b')), (' ')]");
+        check(parser, "[a,% c\n,b]", "~[(('a')), (%), (('b'))]");
+        check(parser, "[=v]", "~[(() <'=' *'v'>)]");
+        check(parser, "[a,=]", "~[(('a')), (() <'='>∅)]");
     }
-    check(list, "[ % c\n =v]", "[' ' % (() '=' =<*'v'>)]");
+    check(list, "[ % c\n =v]", "~[(' ' % () <'=' *'v'>)]");
     let untrimmed = || list_with(Syntax { trim_key_whitespace: false, ..syntax() });
-    check(untrimmed, "[ % c\n =v]", "[((' ' %) '=' =<*'v'>)]");
+    check(untrimmed, "[ % c\n =v]", "~[((' ' %) <'=' *'v'>)]");
 }
 
 /// Whitespace and a comment at every place where noise can stand. The whitespace after a
@@ -534,22 +675,23 @@ const NOISY: &str = "[ % 1\n a % 2\n , % 3\n k % 4\n = % 5\n v % 6\n , % 7\n g %
 
 #[test]
 fn trimmed_noise_is_placed_around_keys_and_values() {
+    // Around a key, the noise is in the entry, and before a key-value separator in the value.
     // In the default value's node the noise surrounds the content; after a group value it
-    // is a child of the list.
-    let expected = "[' ' % (('a')) ' ' % ',' \
-                    ' ' % (('k') ' ' % '=' =<' ' % *'v' ' ' %>) ',' \
-                    ' ' % (('g') ' ' % '=' =<' ' % {*'w'}>) ' ' % ',' \
-                    ' ' %]";
+    // is in the entry again.
+    let expected = "~[(' ' % ('a') ' ' %), \
+                    (' ' % ('k') <' ' % '=' ' ' % *'v' ' ' %>), \
+                    (' ' % ('g') <' ' % '=' ' ' % {*'w'}> ' ' %), \
+                    (' ' %)]";
     check(list, NOISY, expected);
 }
 
 #[test]
 fn untrimmed_keys_keep_their_noise() {
     let parser = || list_with(Syntax { trim_key_whitespace: false, ..syntax() });
-    let expected = "[((' ' % 'a ' %)) ',' \
-                    ((' ' % 'k ' %) '=' =<' ' % *'v' ' ' %>) ',' \
-                    ((' ' % 'g ' %) '=' =<' ' % {*'w'}>) ' ' % ',' \
-                    ' ' %]";
+    let expected = "~[((' ' % 'a ' %)), \
+                    ((' ' % 'k ' %) <'=' ' ' % *'v' ' ' %>), \
+                    ((' ' % 'g ' %) <'=' ' ' % {*'w'}> ' ' %), \
+                    (' ' %)]";
     check(parser, NOISY, expected);
 }
 
@@ -557,21 +699,21 @@ fn untrimmed_keys_keep_their_noise() {
 fn untrimmed_values_keep_their_noise() {
     let parser = || list_with(Syntax { trim_value_whitespace: false, ..syntax() });
     // The group after whitespace is part of a plain value.
-    let expected = "[' ' % (('a')) ' ' % ',' \
-                    ' ' % (('k') ' ' % '=' =<*' ' *% *'v ' *%>) ',' \
-                    ' ' % (('g') ' ' % '=' =<*' ' *% *{'w'} *' ' *%>) ',' \
-                    ' ' %]";
+    let expected = "~[(' ' % ('a') ' ' %), \
+                    (' ' % ('k') <' ' % '=' *' ' *% *'v ' *%>), \
+                    (' ' % ('g') <' ' % '=' *' ' *% *{'w'} *' ' *%>), \
+                    (' ' %)]";
     check(parser, NOISY, expected);
-    check(parser, "[k={w},l]", "[(('k') '=' =<{*'w'}>) ',' (('l'))]");
-    check(parser, "[k=]", "[(('k') '=' =<>∅)]");
-    check(parser, "[k= ]", "[(('k') '=' =<*' '>)]");
+    check(parser, "[k={w},l]", "~[(('k') <'=' {*'w'}>), (('l'))]");
+    check(parser, "[k=]", "~[(('k') <'='>∅)]");
+    check(parser, "[k= ]", "~[(('k') <'=' *' '>)]");
 
     // Nothing at all may stand between a group value and the separator.
     for (input, tree, span) in [
-        ("[k={w} ,l]", "[(('k') '=' =<{*'w'}> ' ') ',' (('l'))]", " "),
-        ("[k={w} ]", "[(('k') '=' =<{*'w'}> ' ')]", " "),
-        ("[k={w}% c\n,l]", "[(('k') '=' =<{*'w'}> %) ',' (('l'))]", "% c\n"),
-        ("[k={w} x,l]", "[(('k') '=' =<{*'w'}> ' x') ',' (('l'))]", "x"),
+        ("[k={w} ,l]", "~[(('k') <'=' {*'w'}> ' '), (('l'))]", " "),
+        ("[k={w} ]", "~[(('k') <'=' {*'w'}> ' ')]", " "),
+        ("[k={w}% c\n,l]", "~[(('k') <'=' {*'w'}> %), (('l'))]", "% c\n"),
+        ("[k={w} x,l]", "~[(('k') <'=' {*'w'}> ' x'), (('l'))]", "x"),
     ] {
         let result = check_errors(parser, input, tree);
         let diagnostic = only_diagnostic(&result);
@@ -589,12 +731,12 @@ fn a_list_that_trims_nothing_keeps_all_noise() {
             ..syntax()
         })
     };
-    let expected = "[((' ' % 'a ' %)) ',' \
-                    ((' ' % 'k ' %) '=' =<*' ' *% *'v ' *%>) ',' \
-                    ((' ' % 'g ' %) '=' =<*' ' *% *{'w'} *' ' *%>) ',' \
-                    ' ' %]";
+    let expected = "~[((' ' % 'a ' %)), \
+                    ((' ' % 'k ' %) <'=' *' ' *% *'v ' *%>), \
+                    ((' ' % 'g ' %) <'=' *' ' *% *{'w'} *' ' *%>), \
+                    (' ' %)]";
     check(parser, NOISY, expected);
-    check(parser, "[ k ={w}, l ]", "[((' k ') '=' =<{*'w'}>) ',' ((' l '))]");
+    check(parser, "[ k ={w}, l ]", "~[((' k ') <'=' {*'w'}>), ((' l '))]");
 }
 
 #[test]
@@ -603,8 +745,8 @@ fn trimming_goes_by_unicode_whitespace() {
     check(
         list,
         "[a\u{a0},\u{a0}k = \u{a0}v\u{a0} , g=\u{a0} {w}\u{a0},]",
-        "[(('a')) '\u{a0}' ',' '\u{a0}' (('k') ' ' '=' =<' \u{a0}' *'v' '\u{a0} '>) ',' ' ' \
-         (('g') '=' =<'\u{a0}' ' ' {*'w'}>) '\u{a0}' ',']",
+        "~[(('a') '\u{a0}'), ('\u{a0}' ('k') <' ' '=' ' \u{a0}' *'v' '\u{a0} '>), \
+         (' ' ('g') <'=' '\u{a0}' ' ' {*'w'}> '\u{a0}'),]",
     );
 }
 
@@ -613,20 +755,20 @@ fn a_paragraph_break_in_the_default_style_is_trimmed_everywhere() {
     for (input, tree) in [
         (
             "[a,\n\nb\n\n,c=1\n\n,d]",
-            "[(('a')) ',' '\n\n' (('b')) '\n\n' ',' (('c') '=' =<*'1' '\n\n'>) ',' (('d'))]",
+            "~[(('a')), ('\n\n' ('b') '\n\n'), (('c') <'=' *'1' '\n\n'>), (('d'))]",
         ),
-        ("[a\n\n=b]", "[(('a') '\n\n' '=' =<*'b'>)]"),
+        ("[a\n\n=b]", "~[(('a') <'\n\n' '=' *'b'>)]"),
         // After a group value, before a separator and before the end of the list.
-        ("[a={b}\n\n,c]", "[(('a') '=' =<{*'b'}>) '\n\n' ',' (('c'))]"),
-        ("[a={b}\n\n]", "[(('a') '=' =<{*'b'}>) '\n\n']"),
+        ("[a={b}\n\n,c]", "~[(('a') <'=' {*'b'}> '\n\n'), (('c'))]"),
+        ("[a={b}\n\n]", "~[(('a') <'=' {*'b'}> '\n\n')]"),
         // Before a value: the group still delimits it.
-        ("[a=\n\n{b,c}]", "[(('a') '=' =<'\n\n' {*'b,c'}>)]"),
-        ("[a=\n\nb]", "[(('a') '=' =<'\n\n' *'b'>)]"),
+        ("[a=\n\n{b,c}]", "~[(('a') <'=' '\n\n' {*'b,c'}>)]"),
+        ("[a=\n\nb]", "~[(('a') <'=' '\n\n' *'b'>)]"),
         // Between other noise.
         (
             "[a= % 1\n\n\n % 2\n {b} % 3\n\n\n \u{a0}\n\n % 4\n,c]",
-            "[(('a') '=' =<' ' % '\n\n\n' ' ' % {*'b'}>) ' ' % '\n\n\n' ' \u{a0}' '\n\n' ' ' % \
-             ',' (('c'))]",
+            "~[(('a') <'=' ' ' % '\n\n\n' ' ' % {*'b'}> ' ' % '\n\n\n' ' \u{a0}' '\n\n' ' ' %), \
+             (('c'))]",
         ),
     ] {
         check(list, input, tree);
@@ -637,7 +779,7 @@ fn a_paragraph_break_in_the_default_style_is_trimmed_everywhere() {
 fn keys_hold_any_nodes_unless_restricted_to_characters() {
     let keys = r"[{a b},\n c=1,d% x";
     let input = format!("{keys}\ne f = 2]");
-    let tree = r"[(({'a b'})) ',' ((n<> 'c') '=' =<*'1'>) ',' (('d' % 'e f') ' ' '=' =<' ' *'2'>)]";
+    let tree = r"~[(({'a b'})), ((n<> 'c') <'=' *'1'>), (('d' % 'e f') <' ' '=' ' ' *'2'>)]";
     check(list, &input, tree);
 
     let restricted = || list().with_keys_as_plain_characters();
@@ -653,15 +795,15 @@ fn keys_hold_any_nodes_unless_restricted_to_characters() {
         .collect();
     assert_eq!(spans, ["{a b}", r"\n ", "% x\n"]);
     // Trimmed noise is not part of the key.
-    check(restricted, "[ % c\n a b % d\n =1]", "[' ' % (('a b') ' ' % '=' =<*'1'>)]");
+    check(restricted, "[ % c\n a b % d\n =1]", "~[(' ' % ('a b') <' ' % '=' *'1'>)]");
 }
 
 #[test]
 fn values_are_looked_up_by_the_flattened_text_of_the_key() {
     let known = || list().with_key("k", spec(MarkerArgumentParser::new("*")));
     for (input, tree) in [
-        ("[{k}=*]", "[(({'k'}) '=' =<*'*'>)]"),
-        ("[ k% c\n =*]", "[' ' (('k') % '=' =<*'*'>)]"),
+        ("[{k}=*]", "~[(({'k'}) <'=' *'*'>)]"),
+        ("[ k% c\n =*]", "~[(' ' ('k') <% '=' *'*'>)]"),
     ] {
         let result = check(known, input, tree);
         let marker = &values(list_node(&result))[0].arguments().unwrap().get(0).unwrap().spec;
@@ -681,20 +823,24 @@ fn values_are_looked_up_by_the_flattened_text_of_the_key() {
 fn separators_inside_nested_constructs_are_content() {
     for value_group in value_groups() {
         let parser = || list_with(Syntax::new(value_group.clone()));
-        check(parser, "[{a,b=c},d]", "[(({'a,b=c'})) ',' (('d'))]");
-        check(parser, "[[a,b=c],d]", "[((['a,b=c'])) ',' (('d'))]");
-        check(parser, r"[\b{a,b=c}\o[d,e]=1]", r"[((b<{'a,b=c'}> o<['d,e']>) '=' =<*'1'>)]");
+        check(parser, "[{a,b=c},d]", "~[(({'a,b=c'})), (('d'))]");
+        check(parser, "[[a,b=c],d]", "~[((['a,b=c'])), (('d'))]");
+        check(parser, r"[\b{a,b=c}\o[d,e]=1]", r"~[((b<{'a,b=c'}> o<['d,e']>) <'=' *'1'>)]");
         check(
             parser,
             r"[k=\begin{env}a,b=c\end{env},d]",
-            r"[(('k') '=' =<*env<List('a,b=c')>>) ',' (('d'))]",
+            r"~[(('k') <'=' *env<List('a,b=c')>>), (('d'))]",
         );
         check(
             parser,
             r"[\begin{env}a,b=c\end{env},d]",
-            r"[((env<List('a,b=c')>)) ',' (('d'))]",
+            r"~[((env<List('a,b=c')>)), (('d'))]",
         );
-        check(parser, r"[k=\b{a,b=c}$d,e$[f,g]]", r"[(('k') '=' =<*b<{'a,b=c'}> *$'d,e'$ *['f,g']>)]");
+        check(
+            parser,
+            r"[k=\b{a,b=c}$d,e$[f,g]]",
+            r"~[(('k') <'=' *b<{'a,b=c'}> *$'d,e'$ *['f,g']>)]",
+        );
     }
 }
 
@@ -707,24 +853,24 @@ fn the_default_value_is_a_group_or_plain_content() {
         for (input, tree) in [
             (
                 "[key = {my value} , other=2]",
-                "[(('key') ' ' '=' =<' ' {*'my value'}>) ' ' ',' ' ' (('other') '=' =<*'2'>)]",
+                "~[(('key') <' ' '=' ' ' {*'my value'}> ' '), (' ' ('other') <'=' *'2'>)]",
             ),
-            ("[key={ a }]", "[(('key') '=' =<{*' a '}>)]"),
+            ("[key={ a }]", "~[(('key') <'=' {*' a '}>)]"),
             (
                 "[key=my value , other=2]",
-                "[(('key') '=' =<*'my value' ' '>) ',' ' ' (('other') '=' =<*'2'>)]",
+                "~[(('key') <'=' *'my value' ' '>), (' ' ('other') <'=' *'2'>)]",
             ),
-            ("[key={a,b}]", "[(('key') '=' =<{*'a,b'}>)]"),
-            ("[key=a{b,c}d]", "[(('key') '=' =<*'a' *{'b,c'} *'d'>)]"),
-            ("[key=]", "[(('key') '=' =<>∅)]"),
-            ("[key={}]", "[(('key') '=' =<{}>∅)]"),
-            ("[key= ,a]", "[(('key') '=' =<' '>∅) ',' (('a'))]"),
+            ("[key={a,b}]", "~[(('key') <'=' {*'a,b'}>)]"),
+            ("[key=a{b,c}d]", "~[(('key') <'=' *'a' *{'b,c'} *'d'>)]"),
+            ("[key=]", "~[(('key') <'='>∅)]"),
+            ("[key={}]", "~[(('key') <'=' {}>∅)]"),
+            ("[key= ,a]", "~[(('key') <'=' ' '>∅), (('a'))]"),
             // Only the first `=` separates.
-            ("[key=a=b]", "[(('key') '=' =<*'a=b'>)]"),
+            ("[key=a=b]", "~[(('key') <'=' *'a=b'>)]"),
             // The list's own closing delimiter is protected as well.
-            ("[key={a]b}]", "[(('key') '=' =<{*'a]b'}>)]"),
-            ("[key=x{a]b{c]}}]", "[(('key') '=' =<*'x' *{'a]b' {'c]'}}>)]"),
-            (r"[key=\b{a]b}]", r"[(('key') '=' =<*b<{'a]b'}>>)]"),
+            ("[key={a]b}]", "~[(('key') <'=' {*'a]b'}>)]"),
+            ("[key=x{a]b{c]}}]", "~[(('key') <'=' *'x' *{'a]b' {'c]'}}>)]"),
+            (r"[key=\b{a]b}]", r"~[(('key') <'=' *b<{'a]b'}>>)]"),
         ] {
             check(parser, input, tree);
         }
@@ -748,12 +894,12 @@ fn the_values_own_delimiters_in_an_argument_of_a_callable() {
     check(
         || list(Delta::new()),
         r"[code=\b{a]b,c},d]",
-        r"[(('code') '=' =<*b<{'a]b,c'}>>) ',' (('d'))]",
+        r"~[(('code') <'=' *b<{'a]b,c'}>>), (('d'))]",
     );
     check(
         || list(angle_brackets_only()),
         r"[code=\b{a,b},c]",
-        r"[(('code') '=' =<*b<{'a,b'}>>) ',' (('c'))]",
+        r"~[(('code') <'=' *b<{'a,b'}>>), (('c'))]",
     );
     let input = r"\kv[code=\b{a]b},c]";
     let argument = spec(list(angle_brackets_only()));
@@ -767,9 +913,9 @@ fn the_lists_own_delimiters_do_not_delimit_a_value() {
     for value_group in value_groups() {
         let parser = || list_with(Syntax::new(value_group.clone()));
         for (input, tree) in [
-            ("[k=[x]y,b]", "[(('k') '=' =<*['x'] *'y'>) ',' (('b'))]"),
-            ("[k=[x,y],b]", "[(('k') '=' =<*['x,y']>) ',' (('b'))]"),
-            ("[k= [x] ]", "[(('k') '=' =<' ' *['x'] ' '>)]"),
+            ("[k=[x]y,b]", "~[(('k') <'=' *['x'] *'y'>), (('b'))]"),
+            ("[k=[x,y],b]", "~[(('k') <'=' *['x,y']>), (('b'))]"),
+            ("[k= [x] ]", "~[(('k') <'=' ' ' *['x'] ' '>)]"),
         ] {
             check(parser, input, tree);
         }
@@ -777,7 +923,7 @@ fn the_lists_own_delimiters_do_not_delimit_a_value() {
     // They do where they are configured for it: as a pair of the parser's own, or in the
     // class form as a pair that the state of the value declares.
     let own = || list_with(Syntax::new(ValueGroup::Rules(vec![pair("[", "]")])));
-    check(own, "[k=[x,y],b]", "[(('k') '=' =<[*'x,y']>) ',' (('b'))]");
+    check(own, "[k=[x,y],b]", "~[(('k') <'=' [*'x,y']>), (('b'))]");
     let declared = || {
         let delta = ParsingStateDelta::new().rules(TokenRulesOverrides {
             groups: GroupOverrides {
@@ -788,7 +934,7 @@ fn the_lists_own_delimiters_do_not_delimit_a_value() {
         });
         with_code(list_with(Syntax::new(ValueGroup::Class(GroupType::Content))), delta)
     };
-    check(declared, "[code=[x,y],b]", "[(('code') '=' =<[*'x,y']>) ',' (('b'))]");
+    check(declared, "[code=[x,y],b]", "~[(('code') <'=' [*'x,y']>), (('b'))]");
 }
 
 #[test]
@@ -804,23 +950,23 @@ fn content_after_a_value(value_group: ValueGroup) {
             .with_key("g", spec(GroupArgumentParser::new(GroupType::Content)))
     };
     for (input, tree, key, span) in [
-        ("[key={a} b, c]", "[(('key') '=' =<{*'a'}> ' b') ',' ' ' (('c'))]", "key", "b"),
-        ("[key={a}{b}]", "[(('key') '=' =<{*'a'}> {'b'})]", "key", "{"),
+        ("[key={a} b, c]", "~[(('key') <'=' {*'a'}> ' b'), (' ' ('c'))]", "key", "b"),
+        ("[key={a}{b}]", "~[(('key') <'=' {*'a'}> {'b'})]", "key", "{"),
         // A key-value separator is content here, and the parse resumes at the entry
         // separator.
         (
             "[ k = {a} % c\n b=c {d,e} ,f=g]",
-            "[' ' (('k') ' ' '=' =<' ' {*'a'}> ' ' % 'b=c ' {'d,e'} ' ') ',' \
-             (('f') '=' =<*'g'>)]",
+            "~[(' ' ('k') <' ' '=' ' ' {*'a'}> ' ' % 'b=c ' {'d,e'} ' '), \
+             (('f') <'=' *'g'>)]",
             "k",
             "b",
         ),
-        ("[k={a}=,f]", "[(('k') '=' =<{*'a'}> '=') ',' (('f'))]", "k", "="),
+        ("[k={a}=,f]", "~[(('k') <'=' {*'a'}> '='), (('f'))]", "k", "="),
         // The key is quoted by its text, or as written where it has none.
-        ("[{k}={a}b]", "[(({'k'}) '=' =<{*'a'}> 'b')]", "k", "b"),
-        (r"[\n k={a}b]", r"[((n<> 'k') '=' =<{*'a'}> 'b')]", r"\n k", "b"),
-        ("[={a}b]", "[(() '=' =<{*'a'}> 'b')]", "", "b"),
-        ("[g=xy,f]", "[(('g') '=' =<*'x'> 'y') ',' (('f'))]", "g", "y"),
+        ("[{k}={a}b]", "~[(({'k'}) <'=' {*'a'}> 'b')]", "k", "b"),
+        (r"[\n k={a}b]", r"~[((n<> 'k') <'=' {*'a'}> 'b')]", r"\n k", "b"),
+        ("[={a}b]", "~[(() <'=' {*'a'}> 'b')]", "", "b"),
+        ("[g=xy,f]", "~[(('g') <'=' *'x'> 'y'), (('f'))]", "g", "y"),
     ] {
         let result = check_errors(one_key, input, tree);
         let diagnostic = only_diagnostic(&result);
@@ -840,7 +986,7 @@ fn an_absent_mandatory_value_is_diagnosed_by_its_own_parser() {
             .with_standalone_arguments_form(standalone_arguments_form());
         list().with_key("see", spec(see)).with_key("opt", spec(nested))
     };
-    let result = check_errors(parser, "[see=sec:a, b]", "[(('see') '=' =absent 'sec:a') ',' ' ' (('b'))]");
+    let result = check_errors(parser, "[see=sec:a, b]", "~[(('see') <'='>∅ 'sec:a'), (' ' ('b'))]");
     let diagnostics: Vec<_> = result.diagnostics.iter().collect();
     assert_eq!(diagnostics.len(), 2);
     assert!(diagnostics[0].data().is::<MissingMandatoryArgument>());
@@ -849,7 +995,7 @@ fn an_absent_mandatory_value_is_diagnosed_by_its_own_parser() {
     assert!(diagnostics[1].data().is::<UnexpectedContentAfterValue>());
     assert_eq!(at(diagnostics[1]), "s");
 
-    let result = check_errors(parser, "[opt= x]", "[(('opt') '=' =absent ' x')]");
+    let result = check_errors(parser, "[opt= x]", "~[(('opt') <'='>∅ ' x')]");
     assert_eq!(at(only_diagnostic(&result)), "x");
 }
 
@@ -859,10 +1005,10 @@ fn a_value_parser_with_a_single_expression_fallback_reads_the_separator() {
         let group = GroupArgumentParser::new(GroupType::Content);
         list().with_key("t", spec(group.with_expression_fallback(fallback)))
     };
-    check(|| parser(true), "[t={x,y},b]", "[(('t') '=' =<{*'x,y'}>) ',' (('b'))]");
-    let result = check_errors(|| parser(true), "[t=,b,c]", "[(('t') '=' =<*','> 'b') ',' (('c'))]");
+    check(|| parser(true), "[t={x,y},b]", "~[(('t') <'=' {*'x,y'}>), (('b'))]");
+    let result = check_errors(|| parser(true), "[t=,b,c]", "~[(('t') <'=' *','> 'b'), (('c'))]");
     assert!(only_diagnostic(&result).data().is::<UnexpectedContentAfterValue>());
-    let result = check_errors(|| parser(false), "[t=,b]", "[(('t') '=' =absent) ',' (('b'))]");
+    let result = check_errors(|| parser(false), "[t=,b]", "~[(('t') <'='>∅), (('b'))]");
     assert!(only_diagnostic(&result).data().is::<MissingMandatoryArgument>());
 }
 
@@ -880,6 +1026,8 @@ enum Fault {
     Fails,
     SameNodeTwice,
     ContentOutOfRange,
+    /// A range that ends at the largest number there is.
+    ContentAtTheLimit,
 }
 
 impl ArgumentParser<Latexlike> for Reckless {
@@ -903,6 +1051,7 @@ impl ArgumentParser<Latexlike> for Reckless {
             }
             Fault::SameNodeTwice => (vec![node, node], 0..2),
             Fault::ContentOutOfRange => (vec![node], 0..7),
+            Fault::ContentAtTheLimit => (vec![node], u32::MAX - 1..u32::MAX),
         };
         Ok(Some(ParsedArgumentNodes::new(nodes, ContentNodes::InRegion(content), ())))
     }
@@ -914,6 +1063,7 @@ fn value_parsers_that_fail_or_break_their_contract() {
         (Fault::Fails, "core.hooks.hook-failed"),
         (Fault::SameNodeTwice, "core.constructs.implementation-error"),
         (Fault::ContentOutOfRange, "core.constructs.implementation-error"),
+        (Fault::ContentAtTheLimit, "core.constructs.implementation-error"),
     ] {
         let parser = || list().with_key("h", spec(Reckless { tokens: 1, fault }));
         for recovery in [Recovery::Strict, Recovery::Tolerant] {
@@ -925,13 +1075,54 @@ fn value_parsers_that_fail_or_break_their_contract() {
 
     // A value parser that reads past the end of the list: the list is unclosed.
     let past_the_end = || list().with_key("h", spec(Reckless { tokens: 3, fault: Fault::None }));
-    let result = check_errors(past_the_end, "[h=a]b,c", "[(('h') '=' =<*'a]b'>) ',' (('c'))");
+    let result = check_errors(past_the_end, "[h=a]b,c", "~[(('h') <'=' *'a]b'>), (('c'))");
     assert!(only_diagnostic(&result).data().is::<UnclosedGroup>());
-    let result = check_errors(past_the_end, "[h=a]bc", "[(('h') '=' =<*'a]b'> 'c')");
+    let result = check_errors(past_the_end, "[h=a]bc", "~[(('h') <'=' *'a]b'> 'c')");
     let ids: Vec<_> = result.diagnostics.iter().map(|d| d.identifier()).collect();
     assert_eq!(ids, ["core.arguments.unexpected-content-after-value", "core.groups.unclosed-group"]);
-    let result = check_errors(past_the_end, "[h=,b]", "[(('h') '=' =<*',b]'>)");
+    let result = check_errors(past_the_end, "[h=,b]", "~[(('h') <'=' *',b]'>)");
     assert!(only_diagnostic(&result).data().is::<UnclosedGroup>());
+}
+
+/// A value parser that returns the nodes of the default value parser, and designates `.0` of
+/// them as the content.
+#[derive(Debug)]
+struct Designates(core::ops::Range<u32>);
+
+impl ArgumentParser<Latexlike> for Designates {
+    fn parse_argument(
+        &self,
+        cx: &mut ParseContext<'_, '_, Latexlike>,
+        spec: &ArgumentSpec<Latexlike>,
+    ) -> ConstructParserResult<Latexlike, Option<ParsedArgumentNodes<Latexlike>>> {
+        let parsed = list().value_parser().parse_argument(cx, spec)?.unwrap();
+        let content = ContentNodes::InRegion(self.0.clone());
+        Ok(Some(ParsedArgumentNodes::new(parsed.nodes, content, ())))
+    }
+}
+
+/// The content that a value parser designates among its own nodes is still these nodes in the
+/// region of the value, where the key-value separator and the noise around it come first.
+#[test]
+fn a_designation_counts_from_the_first_node_of_the_value_parser() {
+    for (content, tree) in [
+        (0..0, "<' ' % '=' ' ' 'v' ' '>∅"),
+        (0..1, "<' ' % '=' *' ' 'v' ' '>"),
+        (1..2, "<' ' % '=' ' ' *'v' ' '>"),
+        (0..3, "<' ' % '=' *' ' *'v' *' '>"),
+        (3..3, "<' ' % '=' ' ' 'v' ' '>∅"),
+    ] {
+        let parser = || list().with_key("k", spec(Designates(content.clone())));
+        check(parser, "[k %c\n = v ]", &format!("~[(('k') {tree})]"));
+    }
+    #[allow(clippy::reversed_empty_ranges)]
+    for content in [0..4, 4..4, 2..1, 0..u32::MAX, u32::MAX..0, u32::MAX..u32::MAX] {
+        let parser = list().with_key("k", spec(Designates(content.clone())));
+        let language = language(Recovery::Tolerant, package(spec(parser)));
+        let error = expect_error(try_parse(&language, "\\kv[k %c\n = v ]"));
+        let condition = error.data().downcast_ref::<ImplementationError>();
+        assert!(condition.is_some(), "{content:?}: {error}");
+    }
 }
 
 /// A macro whose node is generated characters with whitespace at both ends.
@@ -970,8 +1161,8 @@ fn generated_text_is_not_cut_where_the_language_obeys_span_tiling() {
     package.insert(CallableType::Macro, "x", Arc::new(Generated));
     let language = language(Recovery::Strict, package);
     for (input, tree) in [
-        (r"\kv[a=\x,b]", "[(('a') '=' =<*' X '>) ',' (('b'))]"),
-        (r"\kv[\x=1, \x ,b]", "[((' X ') '=' =<*'1'>) ',' ' ' ((' X ')) ',' (('b'))]"),
+        (r"\kv[a=\x,b]", "~[(('a') <'=' *' X '>), (('b'))]"),
+        (r"\kv[\x=1, \x ,b]", "~[((' X ') <'=' *'1'>), (' ' (' X ')), (('b'))]"),
     ] {
         let result = language.parse(input).unwrap();
         check_latexlike_tree_invariants(&result.tree);
@@ -985,7 +1176,7 @@ fn a_token_that_cannot_be_read_after_a_value() {
     let run = |recovery| try_parse(&language(recovery, package(spec(list()))), "\\kv[a={b}\\");
     let result = run(Recovery::Tolerant).unwrap();
     let kv = result.tree.root().child(0).unwrap();
-    assert_eq!(dump_children(kv), "[(('a') '=' =<{*'b'}> '\\')");
+    assert_eq!(dump_children(kv), "~[(('a') <'=' {*'b'}> '\\')");
     let ids: Vec<_> = result.diagnostics.iter().map(|d| d.identifier()).collect();
     assert_eq!(
         ids,
@@ -999,7 +1190,7 @@ fn a_token_that_cannot_be_read_after_a_value() {
     // A strict parse stops where the token is probed.
     assert_eq!(expect_error(run(Recovery::Strict)).identifier(), ids[1]);
     // …and in the value itself.
-    check_errors(list, "[a= \\", "[(('a') '=' =<' ' *'\\'>)");
+    check_errors(list, "[a= \\", "~[(('a') <'=' ' ' *'\\'>)");
 }
 
 #[test]
@@ -1019,18 +1210,18 @@ fn lists_and_other_parsers_as_values() {
     check(
         parser,
         "[see={sec:a, x=y}, b]",
-        "[(('see') '=' =<*{(('sec:a')) ',' ' ' (('x=y'))}>) ',' ' ' (('b'))]",
+        "~[(('see') <'=' ~{*(('sec:a')), *(' ' ('x=y'))}>), (' ' ('b'))]",
     );
     check(
         parser,
         "[style={color=red, width={a]b}} , b]",
-        "[(('style') '=' =<*{(('color') '=' =<*'red'>) ',' ' ' \
-         (('width') '=' =<{*'a]b'}>)}>) ' ' ',' ' ' (('b'))]",
+        "~[(('style') <'=' ~{*(('color') <'=' *'red'>), *(' ' ('width') <'=' {*'a]b'}>)}> ' '), \
+         (' ' ('b'))]",
     );
     check(
         parser,
         "[inner=[a=[b,c],d],e]",
-        "[(('inner') '=' =<*[(('a') '=' =<*['b,c']>) ',' (('d'))]>) ',' (('e'))]",
+        "~[(('inner') <'=' ~[*(('a') <'=' *['b,c']>), *(('d'))]>), (('e'))]",
     );
     let result = check_code(parser, "[code=|a,b%]| , c]");
     assert_eq!(result, "a,b%]");
@@ -1043,7 +1234,7 @@ fn check_code(parser: impl Fn() -> KeyVals, input: &str) -> String {
     let result =
         try_parse(&language(Recovery::Strict, package(spec(parser()))), &input).unwrap();
     let list = list_node(&result);
-    assert_eq!(dump(list.children().iter().next_back().unwrap()), "(('c'))");
+    assert_eq!(dump(list.children().iter().next_back().unwrap()), "(' ' ('c'))");
     let content = values(list)[0].argument_content_nodes(0).unwrap();
     content.iter().map(|node| node.chars().unwrap()).collect()
 }
@@ -1062,25 +1253,27 @@ fn with_code(list: KeyVals, delta: Delta) -> KeyVals {
 #[test]
 fn a_value_is_read_under_the_state_of_its_spec() {
     let raw = || with_code(list(), raw_text());
-    check(raw, r"[code=%x\n,c]", r"[(('code') '=' =<*'%x\n'>) ',' (('c'))]");
-    check(raw, "[code= %x ,c]", "[(('code') '=' =<' ' *'%x' ' '>) ',' (('c'))]");
+    check(raw, r"[code=%x\n,c]", r"~[(('code') <'=' *'%x\n'>), (('c'))]");
+    check(raw, "[code= %x ,c]", "~[(('code') <'=' ' ' *'%x' ' '>), (('c'))]");
 
     let math = || with_code(list(), ParsingStateDelta::new().mode(Mode::Math));
-    let result = check(math, "[code=x+y,{b}]", "[(('code') '=' =<*'x+y'>) ',' (({'b'}))]");
+    let result = check(math, "[code=x+y,{b}]", "~[(('code') <'=' *'x+y'>), (({'b'}))]");
     let entries: Vec<_> = list_node(&result).children().iter().collect();
     let modes: Vec<_> = result.tree.descendants().map(|n| n.parsing_state().mode()).collect();
     assert_eq!(modes.iter().filter(|mode| **mode == Mode::Math).count(), 1);
-    let value = entries[0].child(2).unwrap();
-    assert_eq!(value.child(0).unwrap().parsing_state().mode(), Mode::Math);
+    let value = entries[0].child(1).unwrap();
+    // The state of the value is that of its nodes, and not of the separator before them.
+    assert_eq!(value.child(0).unwrap().parsing_state().mode(), Mode::Text);
+    assert_eq!(value.child(1).unwrap().parsing_state().mode(), Mode::Math);
 }
 
 #[test]
 fn the_values_own_delimiters_work_where_the_state_reads_characters() {
     let raw = || with_code(list(), raw_text());
     for (input, tree) in [
-        ("[code={a,b%]},c]", "[(('code') '=' =<{*'a,b%]'}>) ',' (('c'))]"),
-        ("[code= {a{,}b} ,c]", "[(('code') '=' =<' ' {*'a' *{','} *'b'}>) ' ' ',' (('c'))]"),
-        ("[code=a{b],c}\\,c]", "[(('code') '=' =<*'a' *{'b],c'} *'\\'>) ',' (('c'))]"),
+        ("[code={a,b%]},c]", "~[(('code') <'=' {*'a,b%]'}>), (('c'))]"),
+        ("[code= {a{,}b} ,c]", "~[(('code') <'=' ' ' {*'a' *{','} *'b'}> ' '), (('c'))]"),
+        ("[code=a{b],c}\\,c]", "~[(('code') <'=' *'a' *{'b],c'} *'\\'>), (('c'))]"),
     ] {
         check(raw, input, tree);
     }
@@ -1088,7 +1281,7 @@ fn the_values_own_delimiters_work_where_the_state_reads_characters() {
     let class = || {
         with_code(list_with(Syntax::new(ValueGroup::Class(GroupType::Content))), raw_text())
     };
-    check(class, "[code={a,b]", "[(('code') '=' =<*'{a'>) ',' (('b'))]");
+    check(class, "[code={a,b]", "~[(('code') <'=' *'{a'>), (('b'))]");
 
     // A state that only lacks this one pair keeps its other rules.
     let no_braces = || {
@@ -1104,9 +1297,9 @@ fn the_values_own_delimiters_work_where_the_state_reads_characters() {
     check(
         no_braces,
         "[code=<a,b>{c]<d>}[e,f],c]",
-        "[(('code') '=' =<*<'a,b'> *{'c]' <'d'>} *['e,f']>) ',' (('c'))]",
+        "~[(('code') <'=' *<'a,b'> *{'c]' <'d'>} *['e,f']>), (('c'))]",
     );
-    check(no_braces, "[code={a]},c]", "[(('code') '=' =<{*'a]'}>) ',' (('c'))]");
+    check(no_braces, "[code={a]},c]", "~[(('code') <'=' {*'a]'}>), (('c'))]");
 }
 
 #[test]
@@ -1138,17 +1331,17 @@ fn no_key_value_separator_makes_every_entry_a_key() {
             Syntax { entry_separator: ';', key_value_separator: None, ..syntax() },
         )
     };
-    check(parser, "[a=b, c; =]", "[(('a=b, c')) ';' ' ' (('='))]");
+    check(parser, "[a=b, c; =]", "~[(('a=b, c')); (' ' ('='))]");
 }
 
 #[test]
 fn an_unclosed_list_keeps_what_was_read() {
     for (input, tree) in [
-        ("[a, b=c", "[(('a')) ',' ' ' (('b') '=' =<*'c'>)"),
-        ("[a={b} ", "[(('a') '=' =<{*'b'}>) ' '"),
-        ("[a,", "[(('a')) ','"),
-        ("[a", "[(('a'))"),
-        ("[", "["),
+        ("[a, b=c", "~[(('a')), (' ' ('b') <'=' *'c'>)"),
+        ("[a={b} ", "~[(('a') <'=' {*'b'}> ' ')"),
+        ("[a,", "~[(('a')),"),
+        ("[a", "~[(('a'))"),
+        ("[", "~["),
     ] {
         let result = check_errors(list, input, tree);
         let diagnostic = only_diagnostic(&result);
@@ -1158,9 +1351,9 @@ fn an_unclosed_list_keeps_what_was_read() {
         assert_eq!(at(diagnostic), "[");
     }
     for (inner, tree) in [
-        ("a, b=c", "[(('a')) ',' ' ' (('b') '=' =<*'c'>)"),
-        ("a={b} ", "[(('a') '=' =<{*'b'}>) ' '"),
-        ("a={b} c", "[(('a') '=' =<{*'b'}> ' c')"),
+        ("a, b=c", "~[(('a')), (' ' ('b') <'=' *'c'>)"),
+        ("a={b} ", "~[(('a') <'=' {*'b'}> ' ')"),
+        ("a={b} c", "~[(('a') <'=' {*'b'}> ' c')"),
     ] {
         let input = format!(r"{{\kv[{inner}}} x");
         let result =
@@ -1179,7 +1372,7 @@ fn a_traceback_names_the_list_and_the_key() {
     let result = check_errors(
         list,
         r"[\x, my key = \y]",
-        r"[(('\x')) ',' ' ' (('my key') ' ' '=' =<' ' *'\y'>)]",
+        r"~[(('\x')), (' ' ('my key') <' ' '=' ' ' *'\y'>)]",
     );
     let diagnostics: Vec<_> = result.diagnostics.iter().collect();
     assert_eq!(titles(diagnostics[0]).last(), Some(&"group ‘[’"));
@@ -1212,7 +1405,7 @@ fn value_nodes_name_the_owner_and_share_one_spec_per_value_spec() {
     assert_ne!(specs[0], specs[3]);
 
     // A list as a value is a run of its own; its entries belong to the same callable.
-    let nested = values(top[1].argument_content_nodes(0).unwrap().get(0).unwrap());
+    let nested = values(top[1].child(1).unwrap());
     assert_eq!(spec_ptr(nested[0]), spec_ptr(nested[1]));
     assert!(!specs.contains(&spec_ptr(nested[0])));
     for value in top.iter().chain(&nested) {
@@ -1268,8 +1461,8 @@ fn parse_with_specials(
 fn a_separator_that_ended_a_run_is_not_read_again_under_another_state() {
     // Under the state after `\off`, `,,` is two separators.
     for (input, tree, errors) in [
-        (r"\kv[k\off,,b]", "[(('k' off<>)) ',' ',' (('b'))]", 0),
-        (r"\kv[k={a}\off,,b]", "[(('k') '=' =<{*'a'}> off<>) ',' ',' (('b'))]", 1),
+        (r"\kv[k\off,,b]", "~[(('k' off<>)), (), (('b'))]", 0),
+        (r"\kv[k={a}\off,,b]", "~[(('k') <'=' {*'a'}> off<>), (), (('b'))]", 1),
     ] {
         let result = parse_with_specials(list(), &[",,"], input, Recovery::Tolerant);
         assert_eq!(dump(list_node(&result)), tree, "{input}");
@@ -1294,18 +1487,18 @@ fn specials_of_the_lists_state_right_after_a_value() {
     let plain_form = || trimmed().with_plain_form(Some(GroupType::Content));
     let cases: [(&dyn Fn() -> KeyVals, _, _, _, _); 9] = [
         // A value in its own delimiters.
-        (&trimmed, r"\kv[k={a},,b]", "[(('k') '=' =<{*'a'}> ,,<> 'b')]", "k", 9),
-        (&plain_form, r"\kv[k={a},,b]", "[(('k') '=' =<{*'a'}> ,,<> 'b')]", "k", 9),
-        (&trimmed, r"\kv[k={a} ,,b,]", "[(('k') '=' =<{*'a'}> ' ' ,,<> 'b') ',']", "k", 10),
-        (&untrimmed, r"\kv[k={a} ,,b]", "[(('k') '=' =<{*'a'}> ' ' ,,<> 'b')]", "k", 10),
+        (&trimmed, r"\kv[k={a},,b]", "~[(('k') <'=' {*'a'}> ,,<> 'b')]", "k", 9),
+        (&plain_form, r"\kv[k={a},,b]", "~[(('k') <'=' {*'a'}> ,,<> 'b')]", "k", 9),
+        (&trimmed, r"\kv[k={a} ,,b,]", "~[(('k') <'=' {*'a'}> ' ' ,,<> 'b'),]", "k", 10),
+        (&untrimmed, r"\kv[k={a} ,,b]", "~[(('k') <'=' {*'a'}> ' ' ,,<> 'b')]", "k", 10),
         // Raw text up to the first `,`. What follows is read under the state of the list.
-        (&trimmed, r"\kv[code=a,,b]", "[(('code') '=' =<*'a'> ,,<> 'b')]", "code", 10),
-        (&trimmed, r"\kv[code=,,b]", "[(('code') '=' =<>∅ ,,<> 'b')]", "code", 9),
+        (&trimmed, r"\kv[code=a,,b]", "~[(('code') <'=' *'a'> ,,<> 'b')]", "code", 10),
+        (&trimmed, r"\kv[code=,,b]", "~[(('code') <'='>∅ ,,<> 'b')]", "code", 9),
         // A value that another parser read, or reported as absent.
-        (&trimmed, r"\kv[own={a},,b]", "[(('own') '=' =<{*'a'}> ,,<> 'b')]", "own", 11),
-        (&trimmed, r"\kv[opt=,,b]", "[(('opt') '=' =absent ,,<> 'b')]", "opt", 8),
+        (&trimmed, r"\kv[own={a},,b]", "~[(('own') <'=' {*'a'}> ,,<> 'b')]", "own", 11),
+        (&trimmed, r"\kv[opt=,,b]", "~[(('opt') <'='>∅ ,,<> 'b')]", "opt", 8),
         // Later specials belong to content that is already reported.
-        (&trimmed, r"\kv[k={a},,b,,c]", "[(('k') '=' =<{*'a'}> ,,<> 'b' ,,<> 'c')]", "k", 9),
+        (&trimmed, r"\kv[k={a},,b,,c]", "~[(('k') <'=' {*'a'}> ,,<> 'b' ,,<> 'c')]", "k", 9),
     ];
     for (parser, input, tree, key, position) in cases {
         let result = parse_with_specials(parser(), &[",,"], input, Recovery::Tolerant);
@@ -1336,7 +1529,7 @@ fn specials_of_the_lists_state_right_after_a_value() {
 fn a_value_that_reads_the_specials_itself_gives_one_warning_and_no_error() {
     for recovery in [Recovery::Strict, Recovery::Tolerant] {
         let result = parse_with_specials(list(), &[",,"], r"\kv[k=,,b]", recovery);
-        assert_eq!(dump(list_node(&result)), "[(('k') '=' =<*,,<> *'b'>)]");
+        assert_eq!(dump(list_node(&result)), "~[(('k') <'=' *,,<> *'b'>)]");
         assert_eq!(found(&result), [(Severity::Warning, ",,", 6)]);
     }
 }
@@ -1473,7 +1666,7 @@ fn specials_that_begin_with_a_separator_are_a_warning() {
             parse_with_specials(plain(), &[",,", "=="], r"\kv[a,,b==c,k=d,,e==f]", recovery);
         assert_eq!(
             dump(list_node(&result)),
-            "[(('a' ,,<> 'b' ==<> 'c')) ',' (('k') '=' =<*'d' *,,<> *'e' *==<> *'f'>)]"
+            "~[(('a' ,,<> 'b' ==<> 'c')), (('k') <'=' *'d' *,,<> *'e' *==<> *'f'>)]"
         );
         let found: Vec<_> = result
             .diagnostics
@@ -1517,7 +1710,7 @@ fn no_warning_where_only_the_value_reads_specials() {
     let result = check(
         || with_code(list(), delta()),
         "[code=a,,b,c]",
-        "[(('code') '=' =<*'a' *,,<> *'b'>) ',' (('c'))]",
+        "~[(('code') <'=' *'a' *,,<> *'b'>), (('c'))]",
     );
     assert!(result.diagnostics.is_empty());
     // The same value with the specials in the list's own state.
@@ -1536,9 +1729,9 @@ fn a_paragraph_break_recorded_as_a_callable_is_content() {
         ParsingState::lang_initial_with_packages([package(spec(list()))]).unwrap(),
     );
     for (input, tree, errors) in [
-        ("\\kv[a,\n\nb]", "[(('a')) ',' ((\n\n<> 'b'))]", 0),
-        ("\\kv[a=\n\n{b}]", "[(('a') '=' =<*\n\n<> *{'b'}>)]", 0),
-        ("\\kv[a={b}\n\n,c]", "[(('a') '=' =<{*'b'}> \n\n<>) ',' (('c'))]", 1),
+        ("\\kv[a,\n\nb]", "~[(('a')), ((\n\n<> 'b'))]", 0),
+        ("\\kv[a=\n\n{b}]", "~[(('a') <'=' *\n\n<> *{'b'}>)]", 0),
+        ("\\kv[a={b}\n\n,c]", "~[(('a') <'=' {*'b'}> \n\n<>), (('c'))]", 1),
     ] {
         let result = try_parse(&language, input).unwrap();
         assert_eq!(dump(list_node(&result)), tree);
@@ -1575,24 +1768,24 @@ fn an_argument_without_paragraph_rules_reads_blank_lines_as_whitespace() {
         );
         for (input, tree) in [
             // Around keys, values and separators.
-            ("\\kv[\n\na\n\n,\n\nb]", "['\n\n' (('a')) '\n\n' ',' '\n\n' (('b'))]"),
+            ("\\kv[\n\na\n\n,\n\nb]", "~[('\n\n' ('a') '\n\n'), ('\n\n' ('b'))]"),
             (
                 "\\kv[a\n\n=\n\n{b}\n\n,c]",
-                "[(('a') '\n\n' '=' =<'\n\n' {*'b'}>) '\n\n' ',' (('c'))]",
+                "~[(('a') <'\n\n' '=' '\n\n' {*'b'}> '\n\n'), (('c'))]",
             ),
-            ("\\kv[a=\n\nb\n\n]", "[(('a') '=' =<'\n\n' *'b' '\n\n'>)]"),
+            ("\\kv[a=\n\nb\n\n]", "~[(('a') <'=' '\n\n' *'b' '\n\n'>)]"),
             // Inside a key or a value.
-            ("\\kv[a\n\nb=c\n\nd]", "[(('a\n\nb') '=' =<*'c\n\nd'>)]"),
+            ("\\kv[a\n\nb=c\n\nd]", "~[(('a\n\nb') <'=' *'c\n\nd'>)]"),
             // Groups inherit the state: braces do not bring the paragraph break back.
-            ("\\kv[a={b\n\nc}]", "[(('a') '=' =<{*'b\n\nc'}>)]"),
-            ("\\kv[a=\\b{x\n\ny}]", "[(('a') '=' =<*b<{'x\n\ny'}>>)]"),
+            ("\\kv[a={b\n\nc}]", "~[(('a') <'=' {*'b\n\nc'}>)]"),
+            ("\\kv[a=\\b{x\n\ny}]", "~[(('a') <'=' *b<{'x\n\ny'}>>)]"),
             // A nested list inherits it as well.
             (
                 "\\kv[see=\n\n[x\n\n,y]\n\n]",
-                "[(('see') '=' =<'\n\n' *[(('x')) '\n\n' ',' (('y'))]>) '\n\n']",
+                "~[(('see') <'=' '\n\n' ~[*(('x') '\n\n'), *(('y'))]> '\n\n')]",
             ),
             // The state holds for the argument's opening delimiter, too.
-            ("\\kv\n\n[a,b]", "[(('a')) ',' (('b'))]"),
+            ("\\kv\n\n[a,b]", "~[(('a')), (('b'))]"),
         ] {
             let result = try_parse(&language, input).unwrap();
             assert_eq!(dump(list_node(&result)), tree, "{input:?}");
@@ -1677,7 +1870,7 @@ fn misconfigurations_are_implementation_errors() {
             ..Syntax::new(ValueGroup::Rules(vec![]))
         })
     };
-    check(bare, "[a,b]", "[(('a')) ',' (('b'))]");
+    check(bare, "[a,b]", "~[(('a')), (('b'))]");
 }
 
 /// What is wrong with the answers of [`FaultyDriver`].
@@ -1685,8 +1878,13 @@ fn misconfigurations_are_implementation_errors() {
 enum DriverFault {
     /// The nodes parser names a node condition that was not asked for.
     NodeCondition,
-    /// The nodes parser names a token condition that did not match.
+    /// The nodes parser always names a token condition, whether or not one matched, with the
+    /// position before the token as the one past it.
     TokenCondition,
+    /// The nodes parser names a token condition where none matched.
+    UnmatchedTokenCondition,
+    /// The nodes parser names the position before a matched `,` as the one past it.
+    EntrySeparatorEnd,
     /// The nodes parser returns a state delta.
     Delta,
     /// The content of a paragraph break is a span outside the source.
@@ -1746,6 +1944,21 @@ impl ConstructParser<FaultyLang> for FaultyNodesParser<'_> {
                     after: cx.tokens.position_here(),
                 };
             }
+            DriverFault::UnmatchedTokenCondition => {
+                if !matches!(outcome.stop, StopCause::TokenCondition { .. }) {
+                    outcome.stop = StopCause::TokenCondition {
+                        span: cx.here(),
+                        after: cx.tokens.position_here(),
+                    };
+                }
+            }
+            DriverFault::EntrySeparatorEnd => {
+                if let StopCause::TokenCondition { span, after } = &mut outcome.stop {
+                    if span.content() == "," {
+                        *after = cx.tokens.position_here();
+                    }
+                }
+            }
             DriverFault::Delta => delta = Some(alloc::boxed::Box::new(ParsingStateDelta::new())),
             DriverFault::ParagraphBreakSpan => {}
         }
@@ -1800,7 +2013,18 @@ fn wrong_answers_of_a_driver_are_implementation_errors() {
     );
     for (fault, input, kind) in [
         (DriverFault::NodeCondition, "[a]", ImplementationErrorKind::InvalidStopCause),
+        // No condition matched: in a key, and after a value.
         (DriverFault::TokenCondition, "[a]", ImplementationErrorKind::InvalidStopCause),
+        (
+            DriverFault::UnmatchedTokenCondition,
+            "[a={b}]",
+            ImplementationErrorKind::InvalidStopCause,
+        ),
+        // A separator without an end past it: after a key, and after a value. The list parser
+        // must not read the same separator forever.
+        (DriverFault::EntrySeparatorEnd, "[a,b]", ImplementationErrorKind::InvalidStopCause),
+        (DriverFault::EntrySeparatorEnd, "[a={b},c]", ImplementationErrorKind::InvalidStopCause),
+        (DriverFault::TokenCondition, "[a={b}]", ImplementationErrorKind::InvalidStopCause),
         (DriverFault::Delta, "[a]", ImplementationErrorKind::UnexpectedStateDelta),
         // In a key, before a value and after a value.
         (DriverFault::ParagraphBreakSpan, "[a\n\nb]", ImplementationErrorKind::NodeBuildFailed),

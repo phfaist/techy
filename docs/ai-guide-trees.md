@@ -160,25 +160,33 @@ The argument's parser decides which reader applies:
 | any other parser (codes `m`, `o`, …) | [`parse_keyval`](crate::extract::parse_keyval) on the content | a new tree of copies |
 
 **Never swap them.** No reader can verify which parser ran: `keyvals_argument`
-returns an ordinary `{…}` argument as a plain value, unsplit, and
-[`parsed_keyvals`](crate::extract::parsed_keyvals) (for a group node already
-known to be a list) reads groups such as `{}`, `{a}`, or `{---}` as a list
-without entries, losing the text without an error.
+returns an ordinary `{…}` or `[…]` argument as a plain value, unsplit. An argument
+whose content is in no group (a single token) is `ExtractError::UnexpectedContent`.
 
 Shape of a recorded list, for `\plot[width = {5cm}, draft]`:
 
 ```text
-Group "[" "]"            the list
-├─ Group "" ""           an entry
-│  ├─ Group "" ""        its key: Chars "width"
-│  ├─ Chars " "
-│  ├─ Chars "="
-│  └─ Callable ""        the value; spec: StandaloneArgumentsSpec; argument 0 = " {5cm}"
-├─ Chars ","
-├─ Chars " "
-└─ Group "" ""           an entry with a bare key
-   └─ Group "" ""        its key: Chars "draft"
+Group "[" "]"            the list: NO class (`group_type()` is `None`)
+├─ Group "" ","          entry, no class; span "width = {5cm},"
+│  ├─ Group "" ""        key, no class: Chars "width"
+│  └─ Callable ""        value; spec: StandaloneArgumentsSpec; span " = {5cm}"
+│     ├─ Chars " "       argument 0, region: these four nodes; content: "5cm"
+│     ├─ Chars "="
+│     ├─ Chars " "
+│     └─ Group "{" "}"   Chars "5cm"
+└─ Group "" ""           last entry: no separator; span " draft"
+   ├─ Chars " "
+   └─ Group "" ""        key: Chars "draft"
 ```
+
+- A **plain value** keeps the class of its delimiters on its group. The class is what
+  tells the two forms apart.
+- The **content** of a list argument is the entry groups; its delimiters are outside.
+- **Spans**: `entry.node()` includes surrounding whitespace, comments, and the closing
+  separator; `value.node()` includes the key-value separator. For text, use
+  `key_node()` and `value.content()`.
+- `[a,,b]` has three children and two entries: a group with only whitespace, comments,
+  or nothing in it is no entry, and the views skip it.
 
 Reading: `keyvals_argument` returns `Ok(None)` (absent argument),
 [`KeyValsArgument::List`](crate::extract::KeyValsArgument), or `Plain(content)`
@@ -186,18 +194,26 @@ Reading: `keyvals_argument` returns `Ok(None)` (absent argument),
 [`ParsedKeyVals`](crate::extract::ParsedKeyVals) has `iter()` (source order,
 repeated keys kept), `len()`, `entry(i)`, and `get(key)` (the **last** entry of
 that key). Per [entry](crate::extract::ParsedKeyValEntry): `key()` is `Err` for a
-key that contains a callable, without affecting the other entries; `value()`
-distinguishes three cases:
+key that contains a callable, without affecting the other entries; `value()`:
 
-| Source | `value()` | `is_provided()` | `content()` |
-|---|---|---|---|
-| `draft` | `None` | — | — |
-| `draft=`, default value parser | `Some` | `true` | `Some`, empty |
-| `mark=`, whose own parser reports absent | `Some` | `false` | `None` |
+| Source | `value()` | `content()` |
+|---|---|---|
+| `draft` | `None` | — |
+| `draft=` | `Some` | `Some`, empty |
+| `mark=`, whose own parser finds nothing | `Some` | `Some`, empty |
 
 **A value that is itself a key-value argument** is read with
-`keyvals_argument(value.node(), 0)`. Do not call `parsed_keyvals` on its group: it
-misreads a nested argument that has the plain form.
+`keyvals_argument(value.node(), 0)`. If its parser found no list (`style=`), the
+result is an `UnexpectedContent` that names the value node itself.
+
+**What the reader refuses**, as
+[`ExtractError::UnexpectedContent`](crate::extract::ExtractError::UnexpectedContent)
+naming the first misfit: a child of the list that is not an entry group; an entry
+whose first node, whitespace and comments aside, is not a key group; a node other than
+a value next to the key. Nodes after a value are not checked.
+[`parsed_keyvals(group)`](crate::extract::parsed_keyvals) applies the same rules from
+the list's group node and refuses a group with a class. It never compares characters
+with a separator.
 
 ```rust
 use std::sync::Arc;
@@ -303,11 +319,15 @@ the remedy is an explicit `Emit` takeover
 Context ops accept nodes from **any** tree — the supported route for
 assembling a tree from pieces of several others. Descent is structural,
 never role-conditional. The designated content of a
-[key-value argument](#key-value-lists) that is a list is the list group **with
-its delimiters** (for a plain value: the nodes inside the group), so
+[key-value argument](#key-value-lists) is the nodes inside its group, so
 [`restage_argument_with_content`](crate::transform::RestageContext::restage_argument_with_content)
-replaces the `[…]` of a list as well; to change one value, restage its value
-node (argument `0`).
+keeps the `[…]`. For a list, the new content must be **entry groups**: bare characters
+(`a, b`) make `keyvals_argument` fail. Every entry carries its separator as its closing
+delimiter; the last one has none unless the list ends with a separator (`[a,]`). So
+dropping an entry is safe, but appending one requires a separator on the former last
+entry. To change one value, replace the content
+of argument `0` of its value node; the `=` stays. Dropping the value node leaves a bare
+key.
 
 ## Recomposing: `techy::recompose`
 

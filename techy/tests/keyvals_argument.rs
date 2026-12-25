@@ -13,11 +13,12 @@ use techy::core::constructs::{
     ArgumentParser, KeyValsArgumentParser, KeyValsSyntax, KeyValsValueGroup,
     MarkerArgumentParser, OptionalGroupArgumentParser,
 };
-use techy::core::node::{validate_tree, NodeKind, NodeRef};
+use techy::core::node::{validate_tree, NodeKind, NodeRef, NodeSlice};
 use techy::core::specs::{ArgumentSpec, Package, StandaloneArgumentsSpec};
 use techy::core::token::{GroupOverrides, GroupRule, TokenRulesOverrides};
 use techy::core::{Language, ParseResult, ParsingState, ParsingStateDelta, StdDescentGuardInit};
 use techy::error::{ParseError, Recovery};
+use techy::extract::{keyvals_argument, KeyValsArgument, ParsedKeyVals};
 use techy::latexlike::minidefs::minilatex_package;
 use techy::latexlike::{
     argument_specs, source_recomposer, standalone_arguments_form, CallableType, EnvironmentSpec,
@@ -129,8 +130,73 @@ fn is_value(node: NodeRef<'_, Latexlike>) -> bool {
     })
 }
 
-fn is_wrapper(node: NodeRef<'_, Latexlike>) -> bool {
+fn is_classless(node: NodeRef<'_, Latexlike>) -> bool {
     matches!(node.kind(), NodeKind::Group(data) if data.group_type.is_none())
+}
+
+/// Whether `node` is the group of a list. No other construct of these tests makes a group
+/// without a class and with an opening delimiter.
+fn is_list(node: NodeRef<'_, Latexlike>) -> bool {
+    is_classless(node) && node.group_delimiters().is_some_and(|(open, _)| !open.is_empty())
+}
+
+/// Checks that the children of a list are entry groups, which tile the list: every one ends
+/// with the same separator of one character, except the last, which may end without one and
+/// then holds something.
+fn check_list(list: NodeRef<'_, Latexlike>, input: &str) {
+    let entries: Vec<_> = list.children().iter().collect();
+    let mut separators = Vec::new();
+    for (i, entry) in entries.iter().enumerate() {
+        assert!(is_classless(*entry), "{input:?}: a stray child {}", dump(*entry));
+        let (open, close) = entry.group_delimiters().unwrap();
+        assert_eq!(open, "", "{input:?}");
+        if close.is_empty() {
+            assert_eq!(i + 1, entries.len(), "{input:?}: only the last entry has no separator");
+            assert!(!entry.children().is_empty(), "{input:?}: an empty last entry");
+        } else {
+            assert_eq!(close.chars().count(), 1, "{input:?}");
+            separators.push(close);
+        }
+    }
+    separators.dedup();
+    assert!(separators.len() <= 1, "{input:?}: {separators:?}");
+    for entry in &entries {
+        check_entry(*entry, input);
+    }
+    let (open, _) = list.group_delimiters().unwrap();
+    if let Some(first) = entries.first() {
+        assert_eq!(first.span().start(), list.span().start() + open.len(), "{input:?}");
+    }
+}
+
+/// Checks the nodes of an entry: noise, then the key, then noise alone or a value right after
+/// the key. An entry of noise alone has no key. In the region of the value, the first node
+/// besides noise is the key-value separator, and the content comes after it.
+fn check_entry(entry: NodeRef<'_, Latexlike>, input: &str) {
+    let nodes: Vec<_> = entry.children().iter().collect();
+    let Some(at) = nodes.iter().position(|node| !is_noise(*node)) else { return };
+    assert!(is_classless(nodes[at]), "{input:?}: no key first: {}", dump(entry));
+    assert_eq!(nodes[at].group_delimiters(), Some(("", "")), "{input:?}");
+    let rest = &nodes[at + 1..];
+    let Some(value) = rest.first().copied().filter(|node| is_value(*node)) else {
+        assert!(rest.iter().all(|n| is_noise(*n)), "{input:?}: content after a bare key");
+        assert!(!nodes[at].children().is_empty(), "{input:?}: an empty bare key");
+        return;
+    };
+    let region: Vec<_> = value.children().iter().collect();
+    assert_eq!(value.argument_nodes(0).unwrap().len(), region.len(), "{input:?}");
+    let separator = region.iter().position(|node| !is_noise(*node)).unwrap();
+    assert_eq!(region[separator].chars().map(|c| c.chars().count()), Some(1), "{input:?}");
+    for content in value.argument_content_nodes(0).unwrap().iter() {
+        let before = region[..=separator].iter().any(|node| node.id() == content.id());
+        assert!(!before, "{input:?}: the separator is content");
+    }
+}
+
+/// A comment, or characters that are all whitespace.
+fn is_noise(node: NodeRef<'_, Latexlike>) -> bool {
+    matches!(node.kind(), NodeKind::Comment { .. })
+        || node.chars().is_some_and(|text| text.chars().all(char::is_whitespace))
 }
 
 fn check_node(node: NodeRef<'_, Latexlike>, input: &str) {
@@ -138,13 +204,23 @@ fn check_node(node: NodeRef<'_, Latexlike>, input: &str) {
     for two in children.windows(2) {
         assert_eq!(two[0].span().end(), two[1].span().start(), "{input:?}: a gap: {two:?}");
     }
-    if is_wrapper(node) || is_value(node) {
+    if is_list(node) {
+        check_list(node, input);
+    } else if is_classless(node) || is_value(node) {
+        // The span is that of the children, and for an entry also of the separator after them.
+        let (_, close) = node.group_delimiters().unwrap_or_default();
+        let end = node.span().end() - close.len();
+        assert_eq!(&input[end..node.span().end()], close, "{input:?}");
         if let (Some(first), Some(last)) = (children.first(), children.last()) {
             let expected = first.span().start()..last.span().end();
-            assert_eq!(node.span().range(), expected, "{input:?}: the span of a wrapper");
+            assert_eq!(node.span().start()..end, expected, "{input:?}: the span of a wrapper");
         } else {
-            assert!(node.span().is_empty(), "{input:?}");
+            assert_eq!(node.span().start(), end, "{input:?}");
         }
+    }
+    if is_value(node) {
+        let argument = node.arguments().unwrap().get(0).unwrap();
+        assert!(argument.is_provided(), "{input:?}: a value is always provided");
     }
     if let NodeKind::Chars { .. } = node.kind() {
         assert_eq!(node.chars().unwrap(), node.span().content(), "{input:?}");
@@ -156,22 +232,16 @@ fn dump_all(node: NodeRef<'_, Latexlike>) -> String {
     node.children().iter().map(dump).collect::<Vec<_>>().join(" ")
 }
 
-/// Characters as `'text'`, a comment as `%`, a group as its delimiters around its
-/// children, an entry or a key as `(…)`, a callable as `name<…>`, a value as `=<…>` with
-/// `*` before each content node, `=absent` for an absent value.
+/// Characters as `'text'`, a comment as `%`, a group as its children between its delimiters.
+/// A group without a class is `(…)` with its closing delimiter behind it, `(…),` for an entry,
+/// and `~[…]` if it has an opening delimiter, as a list. A callable is `name<…>`, and a value,
+/// whose name is empty, is `<…>` with `*` before each content node.
 fn dump(node: NodeRef<'_, Latexlike>) -> String {
     match node.kind() {
         NodeKind::Chars { .. } => format!("'{}'", node.chars().unwrap()),
         NodeKind::Comment { .. } => "%".into(),
-        NodeKind::Group(data) if data.group_type.is_none() => format!("({})", dump_all(node)),
-        NodeKind::Group(_) => {
-            let (open, close) = node.group_delimiters().unwrap();
-            format!("{open}{}{close}", dump_all(node))
-        }
+        NodeKind::Group(_) => delimited(node, &dump_all(node)),
         NodeKind::Callable(_) if is_value(node) => {
-            if !node.arguments().unwrap().get(0).unwrap().is_provided() {
-                return "=absent".into();
-            }
             let content: Vec<_> =
                 node.argument_content_nodes(0).unwrap().iter().map(|n| n.id()).collect();
             let mark = |n: NodeRef<'_, Latexlike>| {
@@ -183,18 +253,26 @@ fn dump(node: NodeRef<'_, Latexlike>) -> String {
                 .iter()
                 .map(|child| {
                     if child.children().iter().any(|n| content.contains(&n.id())) {
-                        let (open, close) = child.group_delimiters().unwrap();
                         let inner: Vec<_> = child.children().iter().map(mark).collect();
-                        format!("{open}{}{close}", inner.join(" "))
+                        delimited(child, &inner.join(" "))
                     } else {
                         mark(child)
                     }
                 })
                 .collect();
-            format!("=<{}>", children.join(" "))
+            format!("<{}>", children.join(" "))
         }
         NodeKind::Callable(data) => format!("{}<{}>", data.name, dump_all(node)),
         NodeKind::List => format!("List({})", dump_all(node)),
+    }
+}
+
+/// The dump of a group around that of its children.
+fn delimited(group: NodeRef<'_, Latexlike>, children: &str) -> String {
+    match (group.group_type(), group.group_delimiters().unwrap()) {
+        (None, ("", close)) => format!("({children}){close}"),
+        (None, (open, close)) => format!("~{open}{children}{close}"),
+        (Some(_), (open, close)) => format!("{open}{children}{close}"),
     }
 }
 
@@ -258,15 +336,16 @@ fn absent_values_and_an_absent_argument() {
     expect(
         star(),
         "[s,s=,s=*,s= *]",
-        "[(('s')) ',' (('s') '=' =absent) ',' (('s') '=' =<*'*'>) ',' (('s') '=' =<' ' *'*'>)]",
+        "~[(('s')), (('s') <'='>), (('s') <'=' *'*'>), (('s') <'=' ' ' *'*'>)]",
         &[],
     );
-    // The noise before an absent value goes to the list, as noise after a value.
-    expect(star(), "[s= ,t]", "[(('s') '=' =absent) ' ' ',' (('t'))]", &[]);
+    // An absent value is provided, without content. The noise before it goes to the entry, as
+    // noise after a value.
+    expect(star(), "[s= ,t]", "~[(('s') <'='> ' '), (('t'))]", &[]);
     expect(
         star(),
         "[s=x,t]",
-        "[(('s') '=' =absent 'x') ',' (('t'))]",
+        "~[(('s') <'='> 'x'), (('t'))]",
         &["unexpected-content-after-value @x"],
     );
     for input in [r"\kv", r"\kv x", r"\kv{}", "\\kv% c\n", "\\kv\n\n[a]"] {
@@ -283,10 +362,10 @@ fn absent_values_and_an_absent_argument() {
     let package = Arc::new(package);
     assert_eq!(
         probe_in(vec![Arc::clone(&package)], r"\two[a]{b=c}\two {b}").0,
-        "two<[(('a'))] {(('b') '=' =<*'c'>)}> two<{(('b'))}>"
+        "two<~[(('a'))] ~{(('b') <'=' *'c'>)}> two<~{(('b'))}>"
     );
     let (tree, found) = probe_in(vec![package], r"\begin{kve}[a=1,b]x,y\end{kve}");
-    assert!(found.is_empty() && tree.contains("(('a') '=' =<*'1'>)"), "{tree}");
+    assert!(found.is_empty() && tree.contains("(('a') <'=' *'1'>)"), "{tree}");
 }
 
 // --- a model of the reading rules, against random inputs ----------------------------------------
@@ -378,43 +457,37 @@ fn model(atoms: &[Atom], trim_key: bool, trim_value: bool) -> Vec<ModelEntry> {
     entries
 }
 
-fn read_back(list: NodeRef<'_, Latexlike>, input: &str) -> Vec<ModelEntry> {
+fn read_back(list: NodeRef<'_, Latexlike>, input: &str, trim_value: bool) -> Vec<ModelEntry> {
     let source = |nodes: Vec<NodeRef<'_, Latexlike>>| -> String {
         nodes.iter().map(|n| n.span().content()).collect()
     };
     let mut entries = Vec::new();
-    for child in list.children().iter() {
-        if !is_wrapper(child) {
-            let noise = match child.kind() {
-                NodeKind::Comment { .. } => true,
-                NodeKind::Chars { .. } => {
-                    let text = child.chars().unwrap();
-                    text == "," || text.chars().all(char::is_whitespace)
-                }
-                _ => false,
-            };
-            assert!(noise, "{input:?}: a stray child {}", dump(child));
-            continue;
-        }
-        let key = child.child(0).unwrap();
-        assert!(is_wrapper(key), "{input:?}");
-        let parts: Vec<_> = child.children().iter().collect();
-        let at = parts.iter().position(|n| is_value(*n));
-        let value = at.map(|at| {
-            assert_eq!(parts[at - 1].chars(), Some("="), "{input:?}");
-            let value = parts[at];
+    for entry in list.children().iter() {
+        let parts: Vec<_> = entry.children().iter().collect();
+        let Some(at) = parts.iter().position(|n| !is_noise(*n)) else { continue };
+        let key = parts[at];
+        assert!(is_classless(key), "{input:?}: no key first: {}", dump(entry));
+        assert_eq!(key.group_delimiters(), Some(("", "")), "{input:?}");
+        let value = parts.get(at + 1).copied().filter(|n| is_value(*n));
+        let rest = &parts[at + 1 + usize::from(value.is_some())..];
+        let unexpected = !rest.iter().all(|n| is_noise(*n))
+            // Noise is unexpected as well where the list does not trim it.
+            || (!trim_value && value.is_some() && !rest.is_empty());
+        let value = value.map(|value| {
+            let region: Vec<_> = value.children().iter().collect();
             let content: Vec<_> = value.argument_content_nodes(0).unwrap().iter().collect();
-            let braced = value.children().iter().any(|n| {
+            // Noise and the separator come first, outside the content.
+            let separator = region.iter().position(|n| !is_noise(*n)).unwrap();
+            assert_eq!(region[separator].chars(), Some("="), "{input:?}");
+            assert!(region[..=separator].iter().all(|n| content.iter().all(|c| c.id() != n.id())));
+            let braced = region[separator + 1..].iter().any(|n| {
                 n.group_delimiters() == Some(("{", "}"))
                     && content.iter().all(|c| c.parent().map(|p| p.id()) == Some(n.id()))
                     && (!content.is_empty() || n.children().is_empty())
             });
             (source(content), braced)
         });
-        let unexpected = at.is_some_and(|at| at + 1 < parts.len());
-        if at.is_none() {
-            assert_eq!(parts.len(), 1, "{input:?}: a bare entry holds its key alone");
-        }
+        assert!(value.is_some() || !unexpected, "{input:?}: content after a bare key");
         entries.push(ModelEntry { key: source(key.children().iter().collect()), value, unexpected });
     }
     entries
@@ -474,9 +547,15 @@ fn random_lists_agree_with_a_model_of_the_reading_rules() {
             let input = format!(r"\kv{open}{}{close}", join(&atoms));
             let result = run(&language, &input).unwrap();
             let kv = result.tree.root().child(0).unwrap();
-            let list = kv.argument_content_nodes(0).unwrap().get(0).unwrap();
+            let list = kv.child(0).unwrap();
+            assert!(is_list(list), "{input:?}");
+            let entries = kv.argument_content_nodes(0).unwrap();
+            assert_eq!(entries.len(), list.children().len(), "{input:?}");
+            let separators = atoms.iter().filter(|a| **a == Atom::Separator).count();
+            let has_last = !matches!(atoms.last(), None | Some(Atom::Separator));
+            assert_eq!(entries.len(), separators + usize::from(has_last), "{input:?}");
             let expected = model(&atoms, trim_key, trim_value);
-            let actual = read_back(list, &input);
+            let actual = read_back(list, &input, trim_value);
             let errors = expected.iter().filter(|e| e.unexpected).count();
             if actual != expected || result.diagnostics.len() != errors {
                 failures.push(format!(
@@ -490,6 +569,79 @@ fn random_lists_agree_with_a_model_of_the_reading_rules() {
     failures.sort_by_key(|f| f.len());
     failures.truncate(12);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// What the reader finds: the source of each key, and of the content of its value.
+fn read_view(list: ParsedKeyVals<'_, Latexlike>) -> Vec<(String, Option<String>)> {
+    let source = |nodes: NodeSlice<'_, Latexlike>| -> String {
+        nodes.iter().map(|n| n.span().content()).collect()
+    };
+    list.iter()
+        .map(|entry| {
+            let content = entry.value().map(|value| source(value.content().unwrap()));
+            (source(entry.key_nodes()), content)
+        })
+        .collect()
+}
+
+fn list_of<'t>(node: NodeRef<'t, Latexlike>, input: &str) -> ParsedKeyVals<'t, Latexlike> {
+    match keyvals_argument(node, 0) {
+        Ok(Some(KeyValsArgument::List(list))) => list,
+        other => panic!("{input:?}: {other:?}"),
+    }
+}
+
+/// The reader finds the entries of the model, in the list itself and in a list that is the
+/// value of a key.
+#[test]
+fn the_reader_agrees_with_the_model() {
+    let mut rng = Rng(0x1234_5678_9abc_def1);
+    let parser = list().with_key("see", spec(braces()));
+    let language = language(Recovery::Tolerant, vec![Arc::new(package(spec(parser)))]);
+    for round in 0..600 {
+        let mut atoms: Vec<Atom> = Vec::new();
+        for _ in 0..rng.below(10) {
+            // No line ends: two in a row would make another token.
+            let atom = ATOMS[rng.below(ATOMS.len())];
+            if !matches!(atom, Atom::Comment | Atom::Space("\n" | "\n\n")) {
+                atoms.push(atom);
+            }
+        }
+        let expected: Vec<_> = model(&atoms, true, true)
+            .into_iter()
+            .map(|entry| (entry.key, entry.value.map(|(content, _)| content)))
+            .collect();
+        let text = join(&atoms);
+        let nested = round % 2 == 1;
+        let input = match nested {
+            true => format!(r"\kv[z, see = {{{text}}} , y=1]"),
+            false => format!(r"\kv[{text}]"),
+        };
+        let result = run(&language, &input).unwrap();
+        let mut list = list_of(result.tree.root().child(0).unwrap(), &input);
+        if nested {
+            assert_eq!(list.len(), 3, "{input:?}");
+            let see = list.get("see").unwrap().value().unwrap();
+            list = list_of(see.node(), &input);
+        }
+        assert_eq!(read_view(list), expected, "{input:?}");
+    }
+}
+
+/// Lists in lists, closed or not: a long chain ends at the default descent limit under both
+/// policies.
+#[test]
+fn deep_nesting_ends_at_the_descent_limit() {
+    let package = Arc::new(package(spec(list())));
+    for recovery in [Recovery::Tolerant, Recovery::Strict] {
+        let language = language(recovery, vec![Arc::clone(&package)])
+            .with_descent_guard_init(StdDescentGuardInit::default());
+        for (open, close) in [(r"\kv[a=", "]"), (r"\kv[a=", ""), (r"\kv[", "]"), ("{a=", "}")] {
+            let input = format!(r"\kv[{}{}]", open.repeat(2000), close.repeat(2000));
+            let Err(error) = language.parse(&*input) else { panic!("no limit") };
+            assert!(error.identifier().contains("descent"), "{}", error.identifier());
+        }
+    }
 }
 
 /// Any token soup, malformed input included: no panic, a valid tree, every byte
@@ -594,10 +746,10 @@ fn specials_that_begin_with_a_separator() {
     };
     let warning = |s: &str| format!("separator-read-as-specials @{s}");
     let dash = || separators('-', Some('='));
-    assert_eq!(run(dash(), r"\kv[a-b]"), ("kv<[(('a')) '-' (('b'))]>".into(), vec![]));
+    assert_eq!(run(dash(), r"\kv[a-b]"), ("kv<~[(('a'))- (('b'))]>".into(), vec![]));
     assert_eq!(
         run(dash(), r"\kv[a--b]"),
-        ("kv<[(('a' --<> 'b'))]>".into(), vec![warning("--")])
+        ("kv<~[(('a' --<> 'b'))]>".into(), vec![warning("--")])
     );
     assert_eq!(run(dash(), r"\kv[a---b-c]").1, [warning("---")]);
     assert_eq!(run(dash(), r"\kv[k=a--b-c]").1, [warning("--")]);
@@ -620,11 +772,11 @@ fn specials_that_begin_with_a_separator() {
 #[test]
 fn separators_that_are_syntax() {
     for (separator, tree, found) in [
-        ('{', "kv<[(('a') '=' =<*'1' *{'b]'>)>", &["unclosed-group @{", "unclosed-group @["][..]),
-        (']', "kv<[(('a') '=' =<*'1'>)]> 'b]'", &[]),
-        ('[', "kv<[(('a') '=' =<*'1' *['b']>)>", &["unclosed-group @["]),
-        ('\\', "kv<[(('a') '=' =<*'1' *b<>>)]>", &["missing-mandatory-argument @]"]),
-        ('%', "kv<[(('a') '=' =<*'1' %>)>", &["unclosed-group @["]),
+        ('{', "kv<~[(('a') <'=' *'1' *{'b]'>)>", &["unclosed-group @{", "unclosed-group @["][..]),
+        (']', "kv<~[(('a') <'=' *'1'>)]> 'b]'", &[]),
+        ('[', "kv<~[(('a') <'=' *'1' *['b']>)>", &["unclosed-group @["]),
+        ('\\', "kv<~[(('a') <'=' *'1' *b<>>)]>", &["missing-mandatory-argument @]"]),
+        ('%', "kv<~[(('a') <'=' *'1' %>)>", &["unclosed-group @["]),
     ] {
         let input = format!(r"\kv[a=1{separator}b]");
         let (actual, diagnostics) = probe(separators(separator, Some('=')), &input);
@@ -641,7 +793,8 @@ fn other_delimiters_and_separators() {
     expect(
         separators('→', Some('é')),
         "[ 𝕏é𝕐 → {→é}é {𝕏→} →ü]",
-        "[' ' (('𝕏') 'é' =<*'𝕐' ' '>) '→' ' ' (({'→é'}) 'é' =<' ' {*'𝕏→'}>) ' ' '→' (('ü'))]",
+        "~[(' ' ('𝕏') <'é' *'𝕐' ' '>)→ (' ' ({'→é'}) <'é' ' ' {*'𝕏→'}> ' ')→ \
+         (('ü'))]",
         &[],
     );
     // Several pairs, one of several characters. An opened pair closes by its own closer.
@@ -652,12 +805,22 @@ fn other_delimiters_and_separators() {
         )
         .with_standalone_arguments_form(standalone_arguments_form())
     };
-    expect(several(), "[a=1>>,b)]", "[(('a') '=' =<*'1>>'>) ',' (('b)'))]", &[]);
-    expect(several(), "<<a=|<x,>>>|,b]>>", "<<(('a') '=' =<|<*'x,>>'>|>) ',' (('b]'))>>", &[]);
-    expect(several(), "(a={)},b=x|<,)>|)", "((('a') '=' =<{*')'}>) ',' (('b') '=' =<*'x' *|<',)'>|>))", &[]);
+    expect(several(), "[a=1>>,b)]", "~[(('a') <'=' *'1>>'>), (('b)'))]", &[]);
+    expect(several(), "<<a=|<x,>>>|,b]>>", "~<<(('a') <'=' |<*'x,>>'>|>), (('b]'))>>", &[]);
+    expect(
+        several(),
+        "(a={)},b=x|<,)>|)",
+        "~((('a') <'=' {*')'}>), (('b') <'=' *'x' *|<',)'>|>))",
+        &[],
+    );
     // The delimiters of the list also protect a value.
     let same = || list_with(Syntax::new(ValueGroup::Rules(vec![pair("[", "]")])));
-    expect(same(), "[a=[x,y],b=u[,]v]", "[(('a') '=' =<[*'x,y']>) ',' (('b') '=' =<*'u' *[','] *'v'>)]", &[]);
+    expect(
+        same(),
+        "[a=[x,y],b=u[,]v]",
+        "~[(('a') <'=' [*'x,y']>), (('b') <'=' *'u' *[','] *'v'>)]",
+        &[],
+    );
 }
 
 fn without_groups(overrides: GroupOverrides<Latexlike>) -> ParsingStateDelta<Latexlike> {
@@ -679,7 +842,7 @@ fn a_list_under_a_state_without_groups() {
     );
     assert_eq!(
         tree,
-        "kv<[(('a') '=' =<{*'x,]y'}>) ',' (('{b') '=' =<*'u' *{',]'} *'v'>)]> ' ' {'t'}"
+        "kv<~[(('a') <'=' {*'x,]y'}>), (('{b') <'=' *'u' *{',]'} *'v'>)]> ' ' {'t'}"
     );
     assert!(found.is_empty(), "{found:?}");
 
@@ -698,7 +861,8 @@ fn a_list_under_a_state_without_groups() {
     expect(
         base.with_key("raw", Arc::new(raw)),
         "[raw={a],b},raw= u{v,]}w ,raw=x]",
-        "[(('raw') '=' =<{*'a],b'}>) ',' (('raw') '=' =<' ' *'u' *{'v,]'} *'w' ' '>) ',' (('raw') '=' =<*'x'>)]",
+        "~[(('raw') <'=' {*'a],b'}>), (('raw') <'=' ' ' *'u' *{'v,]'} *'w' ' '>), \
+         (('raw') <'=' *'x'>)]",
         &[],
     );
 }

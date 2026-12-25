@@ -163,37 +163,50 @@ decides which one applies:
 
 Neither function does the other's work: `parse_keyval` does not read a recorded
 list, and `keyvals_argument` does not split content. Call `keyvals_argument` only
-for an argument that a `KeyValsArgumentParser` read. For another argument it can
-answer without an error and lose content, because an ordinary group can look like a
-list without entries ([`parsed_keyvals`](crate::extract::parsed_keyvals) states
-what it checks).
+for an argument that a `KeyValsArgumentParser` read. The tree does not record which
+parser read an argument: a `{…}` argument of another parser comes back as a plain
+value, separators included, and an argument that is a single token is an error.
 
-A recorded list looks like this, here for `\plot[width = {5cm}, draft]`:
+A recorded list looks like this, here for `\plot[width = {5cm}, draft]` (each group
+is shown with its two delimiters):
 
 ```text
 Group "[" "]"                     the list
-├─ Group "" ""                    an entry
+├─ Group "" ","                   the entry "width = {5cm},"
 │  ├─ Group "" ""                 its key
 │  │  └─ Chars "width"
-│  ├─ Chars " "
-│  ├─ Chars "="                   the key-value separator
-│  └─ Callable ""                 the value; its argument 0 is " {5cm}", with the content "5cm"
+│  └─ Callable ""                 its value: argument 0 is " = {5cm}", with the content "5cm"
+│     ├─ Chars " "
+│     ├─ Chars "="                the key-value separator
 │     ├─ Chars " "
 │     └─ Group "{" "}"
 │        └─ Chars "5cm"
-├─ Chars ","                      the entry separator
-├─ Chars " "
-└─ Group "" ""                    an entry with a bare key
-   └─ Group "" ""
+└─ Group "" ""                    the entry " draft", which has a bare key
+   ├─ Chars " "
+   └─ Group "" ""                 its key
       └─ Chars "draft"
 ```
 
-Entries and keys are groups without a class and with empty delimiters. A value is
-a complete argument record, on a callable node with an empty name whose spec is a
-[`StandaloneArgumentsSpec`](crate::core::specs::StandaloneArgumentsSpec). It keeps
-what every argument has: its spec, all its nodes, the designated content, and the
-extension data. A pass over the whole tree meets these nodes as well. Recognize a
-value by the type of its spec, not by its empty name.
+- **The list** is a group with the delimiters of the argument and *without a class*
+  ([`group_type()`](crate::core::node::NodeRef::group_type) is `None`). The group of a
+  plain value keeps the class of its delimiters, which is how the two forms are told
+  apart. The children of a list are its entries and nothing else.
+- **An entry** is a group without a class that opens with nothing and closes with the
+  entry separator, or with nothing if the end of the list ends it. It holds everything
+  of its part of the list, so its span includes the whitespace and comments around the
+  key and the value, and the separator. A part of the list that holds only whitespace and
+  comments, or nothing, as in `[a,,b]`, is such a group without a key. The view does not
+  count it as an entry.
+- **A key** is a group without a class and with empty delimiters.
+- **A value** is a complete argument record, on a callable node with an empty name whose
+  spec is a [`StandaloneArgumentsSpec`](crate::core::specs::StandaloneArgumentsSpec). It
+  keeps what every argument has: its spec, all its nodes, the designated content, and the
+  extension data. The key-value separator is one of its nodes, outside the content, so the
+  span of the value node begins right after the key. For the text of a value, take its
+  content, not its node.
+
+A pass over the whole tree meets these nodes as well. Recognize a value by the type of
+its spec, not by its empty name.
 
 The view spares you this structure. `keyvals_argument` answers `None` for an absent
 argument, and otherwise a
@@ -212,14 +225,25 @@ you read:
 - [`value()`](crate::extract::ParsedKeyValEntry::value), which is `None` for a bare
   key (`draft`). If there is a value,
   [`content()`](crate::extract::ParsedKeyValValue::content) returns its content
-  nodes. They are empty for `draft=` with the default value parser. For a value
-  whose own parser reported the argument as absent, `content()` is `None`, and
-  [`is_provided()`](crate::extract::ParsedKeyValValue::is_provided) is `false`.
+  nodes. They are empty for `draft=`, also if the key has a parser of its own and that
+  parser found no argument.
 
 If the parser of a value is itself a `KeyValsArgumentParser`, read this value in the
-same way: `keyvals_argument(value.node(), 0)`.
+same way: `keyvals_argument(value.node(), 0)`. If that parser found no list, as in
+`style=`, the result is an error that names the node of the value itself.
 [Learn techy by example](crate::guide::learn_by_example#extracting-content) shows
 all of this in code.
+
+The reader checks the structure, and never takes characters for a separator by their
+text. It also reads a list that a [`transform`](#transforming-trees-techytransform) pass
+has changed, as long as the nodes keep the shape above. Anything else is
+[`ExtractError::UnexpectedContent`](crate::extract::ExtractError::UnexpectedContent),
+which names the first node that does not fit: a child of the list that is not an entry,
+an entry whose first node (whitespace and comments aside) is not a key, or a node other
+than a value right after the key. What follows a value is not checked, because it was
+reported when the document was parsed.
+[`parsed_keyvals`](crate::extract::parsed_keyvals) states the rules in full. It reads a
+list from its group node, and refuses a group with a class.
 
 ## Traversing: `techy::visit`
 
@@ -246,17 +270,22 @@ output node came from. The callback contract, the region-editing operations,
 and worked examples are in the [`transform`](crate::transform) module
 documentation.
 
-One detail matters for a pass that replaces the content of arguments, for instance
-with
+A pass can replace the content of an argument with
 [`restage_argument_with_content`](crate::transform::RestageContext::restage_argument_with_content).
-For a [key-value argument](#key-value-lists) that is a list, the designated content is
-the group node of the list, *with its delimiters*. For one that is a plain value, it
-is the nodes inside the group, as for any `[…]` argument. New content for a list
-therefore replaces the `[…]` as well, whereas new content for a plain value goes
-between the delimiters. Ask
-[`keyvals_argument`](crate::extract::keyvals_argument) which form the argument has.
-To change a single value, restage the node of this value: it is a callable, and its
-argument `0` is the value.
+For a [key-value argument](#key-value-lists), as for any `[…]` argument, the content is
+the nodes inside the group, and the delimiters stay. For a list, these nodes are the
+entries, so the new content must consist of entry groups. Characters such as `a, b` are
+not a list, and
+[`keyvals_argument`](crate::extract::keyvals_argument) refuses the result. Ask
+`keyvals_argument` on the input tree which form the argument has.
+
+- Every entry carries its own separator. A pass that drops an entry drops its separator
+  as well. The last entry usually has none, so an entry that is put behind it needs a
+  separator before it: restage the former last entry with the separator as its closing
+  delimiter.
+- To change a single value, replace the content of argument `0` of the value node. The
+  key-value separator and the delimiters of the value stay. A pass that drops the value
+  node leaves a bare key.
 
 ## Composing a value: `techy::recompose`
 

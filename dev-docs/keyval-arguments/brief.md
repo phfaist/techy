@@ -18,9 +18,9 @@ were read at version 0.2.0 (commit `b642968`).*
   serialization of that node. Package 1 is complete without package 2: its trees parse,
   read and re-emit, and writing them reports a typed error until package 2 lands.
 - **This folder is a work-branch document.** Remove it before the branch merges into
-  `main`. The "implementation pending" notes that pointed to it are gone; what remains to
-  be removed is the paragraph "Open:" in [§dd-dr:keyvals-tree-shape], once the redesign of
-  section 13, point 4 is settled. [corrected during the build]
+  `main`. The register holds no reference to it. [corrected during the build]
+- **The tree of a list and the reader** follow the owner's ruling of section 13, point 4.
+  Sections 4 and 5 and section 10 state the shape as built. [changed by the owner's ruling on the tree shape]
 
 ## 1. Purpose
 
@@ -63,8 +63,8 @@ pylatexenc has no parser of this kind, so there is no parity target.
 | D8 | After a value, only whitespace may stand before the entry separator or the end. Anything else is one error that names the key. The parser then reads on to the next entry separator and keeps what it read. | The list parser must find its place again after any value parser. |
 | D9 | The default value parser reads a braced group, or plain content up to the entry separator. It carries its own brace pair. | A braced value must work even where the argument's state reads `{` as a character. |
 | D10 | Two flags control whitespace, one for keys and one for values. Both are on by default. | Keys and values are separate concerns. |
-| D11 | An empty stretch, or one that holds only whitespace and comments, makes no entry. | The tree stays span-tiled with ordinary noise nodes. |
-| D12 | An entry is an untyped group with empty delimiters. Its key is an untyped group with empty delimiters, always. The key-value separator is a characters node. The value is a standalone-arguments node. | A callable appears only where an argument spec really ran, and the value keeps the full argument record. |
+| D11 | An empty stretch, or one that holds only whitespace and comments, makes no entry. Its group in the tree has no key, and the reader skips it. [changed by the owner's ruling on the tree shape] | The tree stays span-tiled with ordinary noise nodes. |
+| D12 | The list is a group without a class. Its children are entry groups without a class, closed by the entry separator. The key is a group without a class and with empty delimiters, always. The value is a standalone-arguments node, and the key-value separator is a characters node in the region of its argument. [changed by the owner's ruling on the tree shape] | The reader never guesses: it reads recorded data only. A callable appears only where an argument spec really ran, and the value keeps the full argument record. |
 | D13 | Arguments on their own are a `Callable` node with an empty name. The language supplies the callable type and the syntax record. | The tree laws already admit this node. In the latexlike family the specials form fits unchanged. |
 | D14 | The node's spec is a core spec with dynamic argument specs and an **owner**. It serializes through the owner. The serializer, the tree driver and the tree format do not change. | An argument spec has no by-value form ([§dd-dr:instance-not-lookup]). The owner is an object that the reading program can find again. |
 | D15 | The reader returns a borrowed view, not a `KeyVals`. | `KeyVals` owns a copied tree. Consumers need the document's own nodes. |
@@ -153,7 +153,7 @@ In a list, each stretch is a key.
 
 - **Empty stretch.** A stretch with no node, or with only whitespace and comments, that
   ends at the entry separator or at the end of the list makes no entry. Its nodes stay
-  in the list as noise.
+  in the tree, in a group without a key (section 4.1). [changed by the owner's ruling on the tree shape]
 - **Empty key.** The same stretch followed by the key-value separator makes an entry
   with an empty key.
 - **Trimming.** With key trimming on, whitespace and comments at both ends of the
@@ -187,9 +187,9 @@ What follows the key decides the entry:
    the key-value separator, as `parse_declared_arguments` calls an argument parser. The
    value parser owns its leading whitespace, as every argument parser does.
 4. **The record.** The result goes into a standalone-arguments node (section 4.4):
-   provided with its nodes, content designation and ext, or absent if the value parser
-   reported the argument absent. `key=` read by the default parser is provided and
-   empty. A bare key has no such node. The three cases stay different.
+   provided with its nodes, content designation and ext. `key=` is provided and empty, also
+   if the value parser reported the argument absent: the key-value separator stands in the
+   argument's region, and an absent argument has none. A bare key has no such node. [changed by the owner's ruling on the tree shape]
 
 After the value (D8):
 
@@ -296,63 +296,77 @@ diagnostics with the live frames, as `parse_construct` pushes
 
 ### 4.1 A list
 
+[changed by the owner's ruling on the tree shape]
+
 For `\item[tag = {My tag}, x]` with both trimming flags on:
 
 ```
-Group "[" "]"                       the list
-├─ Group "" ""                      entry      span: tag = {My tag}
-│   ├─ Group "" ""                  key        span: tag     children: Chars "tag"
-│   ├─ Chars " "                    noise between the key and the separator
-│   ├─ Chars "="                    key-value separator
-│   └─ Callable "" (standalone)     value      span: ␣{My tag}
-│        arg 0   region: Chars " ", Group {My tag}
+Group "[" "]"      no class         the list
+├─ Group "" ","    no class         entry      span: tag = {My tag},
+│   ├─ Group "" "" no class         key        span: tag     children: Chars "tag"
+│   └─ Callable "" (standalone)     value      span: ␣=␣{My tag}
+│        arg 0   region: Chars " ", Chars "=", Chars " ", Group {My tag}
 │                content: My tag    spec: the value spec of `tag`
-├─ Chars ","                        entry separator
-├─ Chars " "                        noise before the next key
-└─ Group "" ""                      entry      span: x
-    └─ Group "" ""                  key        children: Chars "x"
+└─ Group "" ""     no class         entry      span: ␣x
+    ├─ Chars " "                    noise before the key
+    └─ Group "" "" no class         key        children: Chars "x"
 ```
 
-- **The list** is the group of the argument's delimiters, as the group parsers stage it.
-- **An entry** is `GroupData::untyped("", "")`. Its first child is always the key
-  group. If the key-value separator follows the key: noise nodes, then the separator
-  as a one-character `Chars` node, then the value node. After a
-  `UnexpectedContentAfterValue`, the nodes read up to the next entry separator follow
-  the value node.
+- **The list** is the group of the argument, with its delimiters as written and without a
+  class. Its children are entry groups and nothing else.
+- **An entry group** is `GroupData::untyped("", <separator>)`: the closing delimiter is the
+  entry separator as written, or empty for the last stretch. There is one per stretch. A
+  stretch that a separator ends always has its group, even an empty one; the last stretch
+  has one only if it holds at least one node. So `[a,,b]` has three children and two
+  entries, `[a,]` one child, `[a, ]` two children and one entry, `[]` none, `[ ]` one child
+  and no entry.
+- **An entry group holds all nodes of its stretch**, and its span is the whole stretch with
+  the separator. After an `UnexpectedContentAfterValue`, the nodes read up to the next entry
+  separator follow the value node.
 - **A key** is `GroupData::untyped("", "")` over the key's nodes. An empty key is a
-  group with no child and an empty span.
-- **A separator** is a `Chars` node that holds exactly the separator character.
-- **A bare key** is an entry with the key group alone. `key=` is an entry with a
-  separator node and a value node. The two differ in the tree.
+  group with no child and an empty span. A stretch of noise alone has no key group.
+- **A value** follows its key immediately. Its argument's region is the noise before the
+  key-value separator, the separator as a one-character `Chars` node, then what the value's
+  parser returned. The content is what that parser designated.
+- **A bare key** has no value node. `key=` has a value node with empty content. The two
+  differ in the tree. A value parser that reported the argument absent gives the same as an
+  empty value.
 - **A list as a value** is the same shape one level down: the value node's argument
   holds a list group.
+- **Separators as text.** They are recorded as a place in the source where the language
+  obeys span tiling, and as owned text otherwise.
 
 ### 4.2 The plain form, and how to tell the two forms apart
 
-The plain form has the tree of `OptionalGroupArgumentParser`: the group, its children
-as read, and a content designation that names the children of the group (or of the lone
-brace group).
+[changed by the owner's ruling on the tree shape]
 
-The **content designation** tells the forms apart, and the parser records it:
+The plain form has the tree of `OptionalGroupArgumentParser`: the group with the class of its
+delimiter rule, its children as read, and a content designation that names the children of
+the group (or of the lone brace group).
 
-| Form | Content designation of the argument | Content parent |
+In both forms the content is the children of a group (`ContentNodes::InChildrenOf`). The
+**class of this group** tells the forms apart:
+
+| Form | Content of the argument | Class of the content parent |
 |---|---|---|
-| plain | the children of the group, or of the lone brace group | a group |
-| list | the list group node itself (`ContentNodes::InRegion`) | the callable |
+| plain | the children of the group, or of the lone brace group | the class of the delimiter rule |
+| list | all children of the list group: the entry groups | none |
 
 ### 4.3 Where whitespace and comments go
+
+[changed by the owner's ruling on the tree shape]
 
 The rules keep every byte in exactly one child, so the tree stays span-tiled.
 
 | Noise | With trimming on | With trimming off |
 |---|---|---|
-| before a key | a child of the list, before the entry | inside the key group |
-| after a bare key | a child of the list, after the entry | inside the key group |
-| between a key and the key-value separator | a child of the entry, before the separator node | inside the key group |
-| before a value | inside the value node, as leading noise of the argument region | part of the value's content (default parser) |
-| after a plain value of the default parser | inside the value node, after the content | part of the value's content |
-| after any other value, before the entry separator | a child of the list, after the entry | not allowed (`UnexpectedContentAfterValue`) |
-| an empty or noise-only stretch | children of the list | children of the list |
+| before a key | a child of the entry, before the key group | inside the key group |
+| after a bare key | a child of the entry, after the key group | inside the key group |
+| between a key and the key-value separator | in the region of the value, before the separator node | inside the key group |
+| before a value | in the region of the value, after the separator node | part of the value's content (default parser) |
+| after a plain value of the default parser | in the region of the value, after the content | part of the value's content |
+| after any other value, before the entry separator | a child of the entry, after the value node | not allowed (`UnexpectedContentAfterValue`) |
+| an empty or noise-only stretch | children of its entry group, which has no key | the same |
 
 Trimming cuts a `Chars` node at its edge where the content loop merged whitespace with
 characters. Owned text is not cut in a language that obeys span tiling: its whitespace stays
@@ -367,11 +381,11 @@ The value node is a `Callable` node:
 | `callable_type` | supplied by the language |
 | `name` | empty |
 | `spec` | a `StandaloneArgumentsSpec` (below) |
-| `arguments` | one `ParsedArgument`: the value spec, the region, the content designation, the ext, or absent |
+| `arguments` | one `ParsedArgument`: the value spec, the region, the content designation, the ext; always provided in a list [changed by the owner's ruling on the tree shape] |
 | `slots` | none |
 | `invocation_syntax` | supplied by the language |
 | children | exactly the nodes of the argument region |
-| span | the span of its children; empty, at the position after the separator, if it has none |
+| span | the span of its children, from the end of the key on; the key-value separator is one of them [changed by the owner's ruling on the tree shape] |
 
 The parser stages it with `ParseContext::stage_node`. `stage_invocation` does not
 apply: there is no trigger token.
@@ -475,9 +489,9 @@ pub enum KeyValsArgument<'t, L: Lang, A = ()> {
 pub fn keyvals_argument<'t, L: Lang, A>(node: NodeRef<'t, L, A>, index: usize)
     -> Result<Option<KeyValsArgument<'t, L, A>>, ExtractError>;
 
-/// Reads a node that is known to be a list group. For a value that is itself a key-value
-/// argument, use `keyvals_argument(value.node(), 0)`: this function misreads a nested list
-/// in the plain form. [corrected during the build]
+/// Reads a list from its group node, which has no class. For a value that is itself a
+/// key-value argument, use `keyvals_argument(value.node(), 0)`.
+/// [changed by the owner's ruling on the tree shape]
 pub fn parsed_keyvals<'t, L: Lang, A>(list: NodeRef<'t, L, A>)
     -> Result<ParsedKeyVals<'t, L, A>, ExtractError>;
 
@@ -492,7 +506,7 @@ impl ParsedKeyVals<'t, L, A> {
 }
 
 impl ParsedKeyValEntry<'t, L, A> {
-    pub fn node(&self) -> NodeRef<'t, L, A>;            // the entry group
+    pub fn node(&self) -> NodeRef<'t, L, A>;            // the entry group, separator included
     pub fn key_node(&self) -> NodeRef<'t, L, A>;        // the key group
     pub fn key_nodes(&self) -> NodeSlice<'t, L, A>;
     pub fn key(&self) -> Result<Cow<'t, str>, ExtractError>;   // NonCharsContent if no text
@@ -500,7 +514,7 @@ impl ParsedKeyValEntry<'t, L, A> {
 }
 
 impl ParsedKeyValValue<'t, L, A> {
-    pub fn node(&self) -> NodeRef<'t, L, A>;            // the standalone-arguments node
+    pub fn node(&self) -> NodeRef<'t, L, A>;            // the standalone node, with the `=`
     pub fn spec(&self) -> &'t Arc<ArgumentSpec<L>>;
     pub fn is_provided(&self) -> bool;
     pub fn nodes(&self) -> Option<NodeSlice<'t, L, A>>;    // the argument's region
@@ -511,10 +525,17 @@ impl ParsedKeyValValue<'t, L, A> {
 
 Notes on the reader:
 
-- It reads node data and the structure of section 4, never spans. It skips separator
-  nodes, whitespace and comments. Any other child of the list that is not an entry is
-  `ExtractError::UnexpectedContent`. The tree does not record which characters are the
-  separators; section 13, point 4 has the rule. [corrected during the build]
+- It reads node data and the structure of section 4, never spans, and it never recognizes a
+  separator by its text. [changed by the owner's ruling on the tree shape]
+  - `keyvals_argument`: an absent argument is `None`. If the content is the children of a
+    group with a class, it is a plain value; of a group without a class, a list, read by
+    `parsed_keyvals`. Content in no group is `UnexpectedContent`.
+  - `parsed_keyvals`: the node must be a group without a class, and every child an entry
+    group (no class, empty opening delimiter). In an entry group, noise aside, the first
+    node must be a key group (no class, empty delimiters), and the next one, if any, a
+    callable with a `StandaloneArgumentsSpec` and exactly one argument. What follows the
+    value is not checked. An entry group of noise alone is skipped.
+  - Anything else is `ExtractError::UnexpectedContent` at the first node that does not fit.
 - `keyvals_argument` on a node that is not a callable, or with an index beyond the
   arguments, returns the new variants `ExtractError::NotACallable` and
   `ExtractError::ArgumentIndexOutOfRange`. An argument whose content is a single token is
@@ -565,16 +586,19 @@ loop:
         or end of input, or a foreign close:
             first stretch, plain form on, no separator seen → plain value: done
             otherwise → make the bare-key entry (if the stretch is a key) and finish
-        entry separator → make the bare-key entry; stage the separator node; consume it
+        entry separator → stage the entry group with the separator as its closing
+            delimiter, also for a stretch without a key; consume it
         key-value separator → make the key; stage the separator node; consume it;
-            read the value (3.6); stage the value node; check what follows (D8)
+            read the value (3.6); stage the value node, with the noise before the separator
+            and the separator in its region; check what follows (D8)
+        [changed by the owner's ruling on the tree shape]
 close the list: consume the own close, or report UnclosedGroup; stage the list group
 ```
 
 Points to get right:
 
 - **The stop token.** The run leaves it unconsumed at its own start, with its
-  pre-space already flushed into the preceding nodes. Stage the separator node from the
+  pre-space already flushed into the preceding nodes. Record the separator from the
   span in `StopCause::TokenCondition`, and move the reader with the `after` position.
   For a close, read the delimiter off the span in `StopCause::UnexpectedGroupClose`; do
   not peek the token again under another state.
@@ -630,9 +654,10 @@ node of what remains.
 
 Follow `EmbellishmentsArgumentParser`: where the language obeys span tiling, compute the
 span of a wrapper group from its children; otherwise take the span that the reader
-describes between two stream positions (`ParseContext::source_span_within`). Stage a
-separator node with `node_text_content`-style data, never by assuming that a span spells
-the character.
+describes between two stream positions (`ParseContext::source_span_within`). The span of an
+entry that a separator ends is always the range from the start of the stretch to the end of
+the separator. [changed by the owner's ruling on the tree shape] Record a separator with
+`node_text_content`-style data, never by assuming that a span spells the character.
 
 ### 6.6 The arguments owner
 
@@ -721,7 +746,11 @@ Parser (strict and tolerant, with `check_tree_invariants` and the preset's check
 every tree):
 
 - each row of the tables in sections 3.4 and 3.7;
-- bare key, `key=`, and a value parser that reports absent: three different trees;
+- bare key and `key=`: two different trees; a value parser that reports absent gives a
+  provided value with empty content; [changed by the owner's ruling on the tree shape]
+- the shape of section 4.1: the children of a list are entry groups only, how many there are
+  for empty stretches, the class of the group in both forms, and the spans of entries, keys
+  and values; [changed by the owner's ruling on the tree shape]
 - empty stretches: `a,,b`, a trailing separator, `a, ,b`, `[=v]`;
 - both trimming flags, on and off, with whitespace and comments at every position of
   section 4.3;
@@ -753,7 +782,11 @@ Reader:
 - the two forms through `keyvals_argument`, also for a list as a value; a list group
   through `parsed_keyvals`; [corrected during the build]
 - a tree changed by a restage inside a key and inside a value (a placeholder replaced
-  by characters, merged characters nodes).
+  by characters, merged characters nodes);
+- a restage that replaces the content of a list keeps its delimiters; one that removes a
+  value node leaves a bare key; [changed by the owner's ruling on the tree shape]
+- the arguments of other parsers through `keyvals_argument`, and hand-built trees that break
+  each rule of section 5: `UnexpectedContent` at the first node that does not fit. [changed by the owner's ruling on the tree shape]
 
 Serialization (package 2):
 
@@ -801,7 +834,7 @@ Section numbers are those of the request.
 | §3.1 separators | each is one character |
 | §3.1 whitespace settings | two flags: keys, values |
 | §3.2 rules of the list | as asked; a key may hold any nodes; a new option requires characters |
-| §3.3 an entry is a callable named by its key | an entry is a group; its key is a group; its value is a standalone-arguments node. Properties 1 to 5 of §3.6 hold |
+| §3.3 an entry is a callable named by its key | an entry is a group; its key is a group; its value is a standalone-arguments node (section 10.3). Of the properties of §3.6: property 1 changes, in that the span of an entry node is its whole stretch, with the whitespace and comments around key and value and with the entry separator, while the key and its span are recorded as asked (the key group); property 2 holds, with `value.content()` as the content nodes, since the key-value separator is a node of the value's region outside its content, and with the limit of section 10.3 for a value that its own parser reports as absent; properties 3, 4, 5 and 7 hold. [changed by the owner's ruling on the tree shape] |
 | §3.4 plain form when no `=` stands at top level | plain form when **no separator** stands at top level: `\item[Hello, world]` is two keys and needs `\item[{Hello, world}]` |
 | §3.5 the reader | a view, as asked. The key text is not trimmed by the reader: key trimming decides what the key holds |
 | §3.6 property 6 | holds for every argument that is a plain value, with the limit of section 10.4 |
@@ -832,26 +865,81 @@ Section numbers are those of the request.
   `SerializeError::MissingArgumentsOwner` where there is none, and usually with
   `SerializeError::UnidentifiedArgumentSpec` where it is the wrong one.
 
-### 10.3 Reading the result
+### 10.3 The tree, and reading it
+
+[changed by the owner's ruling on the tree shape]
+
+**The tree of a list**, for `\kv[a = 1, b]`:
+
+```
+group "[" … "]"       no class     the list
+├─ group "" … ","     no class     entry  "a = 1,"
+│  ├─ group "" … ""   no class     key:   Chars "a"
+│  └─ callable ""                  value  " = 1"
+│       region:  " "  "="  " "  "1"       content: "1"
+└─ group "" … ""      no class     entry  " b"
+   ├─ Chars " "
+   └─ group "" … ""   no class     key:   Chars "b"
+```
+
+- **A list group has no class.** `group_type()` is `None`, and the delimiters are those
+  written. In the plain form the group has the class of its delimiter rule. FLM code that
+  finds the `[…]` of an argument by its class finds it for a plain value only.
+- **The missing class does not identify a list among all groups.** Embellishments are groups
+  without a class, too. Find lists through the argument.
+- **The content of a list argument** (`argument_content_nodes`) is its entry groups, as the
+  content of a plain value is the nodes inside its group. The delimiters are outside in both
+  forms.
+- **An entry group** holds its whole stretch. Its closing delimiter is the entry separator,
+  or empty if the end of the list ends it. A stretch without a key (`[a,,b]`, `[a, ]`) has a group of this
+  form, too, and is no entry.
+- **The span of an entry node** is the whole stretch: whitespace and comments around key and
+  value, and the separator. To point a diagnostic at a key or a value, use the span of
+  `key_node()` or the content of the value.
+- **The span of a value node** begins right after the key and includes the key-value
+  separator. `value.nodes()` includes the separator and the noise around it;
+  `value.content()` does not.
+- **An empty value.** `draft` has no value. `draft=` has a provided value with empty content.
+  A value whose own parser found nothing (`mark=` with an optional star) is recorded the same
+  way: `is_provided()` is `true` for every parsed value. To tell the two apart, look at the
+  spec of the value.
+
+**The reader.**
 
 - **The entry point is `extract::keyvals_argument(node, index)`.** It returns `None` for an
   absent argument, `KeyValsArgument::Plain(nodes)` or `KeyValsArgument::List(list)`.
 - **A value that is itself a key-value argument** is read with
-  `keyvals_argument(value.node(), 0)`. `parsed_keyvals(group)` is only for a node that is
-  known to be a list group: it misreads a nested argument that has the plain form.
+  `keyvals_argument(value.node(), 0)`. If its parser found no list (`style=`), the result is
+  `UnexpectedContent` that names the value node itself.
 - **Use the reader only for arguments that a `KeyValsArgumentParser` read.** It cannot tell
-  which parser ran. The `{…}` of a `GroupArgumentParser` comes back as a plain value. An
-  argument whose content is a single token is `ExtractError::UnexpectedContent`.
-- **Three kinds of entry**: a bare key (`draft`) has no value; `draft=` has a provided, empty
-  value; a value whose own parser found nothing has a value that is not provided.
+  which parser ran. The `{…}` of a `GroupArgumentParser` comes back as a plain value.
 - **`get` returns the last entry** of a key. Duplicates, unknown keys and missing values are
   not diagnosed; FLM reports them.
-- **A pass over the tree** meets nodes that FLM does not know yet: entry and key groups
-  without a class and with empty delimiters, and value nodes, which are callables of the
-  specials form with an empty name. `specials_name()` answers `Some("")` for them.
-  Recognize them by the type of their spec, `StandaloneArgumentsSpec`.
-- **A restage pass** may change the nodes inside keys and values. If it changes the
-  characters nodes between the entries, the rule of section 13, point 4 applies.
+- **What it refuses**, as `ExtractError::UnexpectedContent` at the first node that does not
+  fit:
+  - an argument whose content is in no group, such as a single token;
+  - for `parsed_keyvals`, a group with a class, such as `{a}` or the group of a plain value;
+  - a child of a list that is not an entry group: characters, comments, whitespace too;
+  - an entry whose first node, whitespace and comments aside, is not a key group;
+  - a node other than a value next to the key, such as a separator as characters.
+
+  It does not check what follows a value, nor which separators the entries have. A group
+  without a class reads as an empty list if it has no children, or if all its children are
+  entry groups without a key.
+
+**Passes over the tree.**
+
+- **Unknown nodes.** A pass meets the groups without a class, and value nodes, which are
+  callables of the specials form with an empty name. `specials_name()` answers `Some("")`
+  for them. Recognize them by the type of their spec, `StandaloneArgumentsSpec`.
+- **Inside keys and values** a restage pass may change anything.
+- **The content of a list** can be replaced with `restage_argument_with_content`. The
+  delimiters stay, and the new content must be entry groups.
+- **Entries** can be dropped or put in another order. Each carries its own separator, and
+  an entry that the end of the list ends has none. If such an entry is no longer the last one,
+  it needs a separator to be written back correctly.
+- **A value** keeps its key-value separator if the content of its argument is replaced. If its
+  node is dropped, the key is bare.
 
 ### 10.4 Limits to know
 
@@ -914,7 +1002,8 @@ Philippe has not decided these. Each is the choice this brief makes.
    `ExtractError::NotACallable`, `ExtractError::ArgumentIndexOutOfRange`,
    `SerializeError::MissingArgumentsOwner`, `SerializeError::UnidentifiedArgumentSpec` and
    `DeserializeError::UnresolvedArgumentSpec`. [corrected during the build]
-2. **Telling the forms apart** by the content designation (section 4.2).
+2. **Telling the forms apart** by the class of the content's group (section 4.2): ruled, see
+   section 13, point 4. [changed by the owner's ruling on the tree shape]
 3. **Syntax settings are fixed at construction** (`KeyValsSyntax`), because the default
    value parser is built from them. The other options are builder methods.
 4. **State effects do not cross entries**: every stretch and every value starts from the
@@ -927,10 +1016,12 @@ Philippe has not decided these. Each is the choice this brief makes.
    in the reader, so `{tag}=x` is the key `tag`.
 8. **With value trimming off**, whitespace between a braced or custom value and the
    entry separator is `UnexpectedContentAfterValue`.
-9. **The placement of noise** of section 4.3. In particular, the trailing whitespace of
-   a default plain value stays inside the value node.
+9. **The placement of noise** of section 4.3: ruled with the tree shape. The trailing
+   whitespace of a default plain value stays inside the value node. [changed by the owner's ruling on the tree shape]
 10. **`[=v]`** makes an entry with an empty key.
-11. **A value parser that reports absent** gives a value node whose argument is absent.
+11. **A value parser that reports absent** gives a value node whose argument is provided, with
+    empty content: the separator needs a region. Philippe has not decided this.
+    [changed by the owner's ruling on the tree shape]
 12. **The unknown-key spec defaults** to the default value parser with no delta.
 13. **The claimed-separator warning** looks at the first character of a specials token
     only. A specials trigger that contains a separator later is not detected.
@@ -954,8 +1045,8 @@ Philippe has not decided these. Each is the choice this brief makes.
     - Section 4.4: a `StandaloneArgumentsSpec` that a provider holds reports
       `MisconfiguredParser` when it is invoked.
     - Section 5: `KeyValsSyntax::new`, and the helper `latexlike::standalone_arguments_form`.
-    - Section 5: a nested key-value argument is read with `keyvals_argument(value.node(), 0)`,
-      not with `parsed_keyvals`.
+    - Section 5: a nested key-value argument is read with `keyvals_argument(value.node(), 0)`.
+      `parsed_keyvals` refuses one in the plain form. [changed by the owner's ruling on the tree shape]
     - Section 5: `ExtractError::NotACallable` and `ExtractError::ArgumentIndexOutOfRange`, and
       content that is a single token is `UnexpectedContent`.
     - Section 6.3: the list runs as a construct through `parse_construct`, so the descent guard
@@ -983,9 +1074,8 @@ Philippe has not decided these. Each is the choice this brief makes.
 
 ## 13. Open points and rulings
 
-Philippe has ruled on points 1 to 3. The register states them in [§dd-dr:keyvals-argument].
-Point 4 is refused as built and under redesign; the entry [§dd-dr:keyvals-tree-shape]
-carries it in a paragraph that starts with "Open:". [corrected during the build]
+Philippe has ruled on all four points. The register states points 1 to 3 in
+[§dd-dr:keyvals-argument] and point 4 in [§dd-dr:keyvals-tree-shape]. [changed by the owner's ruling on the tree shape]
 
 1. **A paragraph break in a list: ruled.** The core reports nothing of its own for it and
    gets no condition for it; a language that needs one provides it itself.
@@ -1007,10 +1097,16 @@ carries it in a paragraph that starts with "Open:". [corrected during the build]
    `OptionalGroupArgumentParser` only for a driver that keeps the standard group parser. This
    is documented.
    - *Rejected for now:* a driver hook for the list's group.
-4. **Separators in the reader: refused, under redesign.**
-   - *What the code holds until then:* the tree does not record the separators, so the reader
-     accepts a characters node among a list's children if its non-whitespace characters are
-     one and the same character throughout the list. An ordinary group such as `{a}` or
-     `{---}` thus reads as a list without entries.
-   - *The ruling:* the reader must never guess. The shape of the tree of a list and the reader
-     are being redesigned with Philippe, so that the reader reads recorded data only.
+4. **The tree of a list and the reader: ruled.** [changed by the owner's ruling on the tree shape]
+   - *Refused:* a reader that takes a characters node among the entries for a separator by its
+     text. "This is a poor workaround. Not good. Never guess."
+   - *The ruling:* "The proposed node structure is good, using group nodes with no class." The
+     list is a group without a class. Its children are entry groups without a class, closed by
+     the entry separator. The key-value separator belongs to the region of the value's
+     argument. The content of the argument is the children of its group in both forms, and the
+     class of the group tells the forms apart (section 4).
+   - The reader reads recorded data only and reports what does not fit (section 5).
+   - *Rejected:* a class of its own for the list group; the other alternatives stand in
+     [§dd-dr:keyvals-tree-shape].
+   - *Not covered by the ruling:* how a value is recorded whose parser reports it as absent
+     (section 11, point 11).
