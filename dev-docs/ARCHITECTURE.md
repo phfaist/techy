@@ -483,6 +483,10 @@ is the sanctioned downcast channel for preset finalization
   forms are shipped parser implementations parameterized by group class and rules.
   `provenance()` (defaulted `None`) exposes the spec's `SpecProvenance` stamp through
   the trait object, no downcast needed ([§dd-dr:instance-not-lookup]).
+- **One spec type defines nothing**: `StandaloneArgumentsSpec`, which a parser creates for
+  arguments that follow no trigger ([§dd-arch:constructs]). No name may resolve to it:
+  invoking it is a `MisconfiguredParser` implementation error
+  ([§dd-dr:standalone-arguments]).
 - **The full-takeover escape hatch** is `make_invocation_parser`: a factory moving a
   fresh single-use construct parser to the caller, invocation facts traveling inside
   the parser instance. Overriding it is how `\verb`, tabular preambles, and FLM's rich
@@ -523,7 +527,8 @@ detail and the opt-in, run-once `check_provider_commands_shadowed_by_escape` ins
 [§dd-dr:resolution-extraction] (the standalone `resolve_command_in_scopes` in
 `core::specs`; the resolution family beside it),
 [§dd-dr:named-first-constructors] (`new(parser, name)` primary, `new_unnamed`
-marked; `ParsedSlot` mirrored).
+marked; `ParsedSlot` mirrored), [§dd-dr:standalone-arguments] (the spec created during a
+parse, and its owner).
 
 ## Node trees [§dd-arch:nodes]
 
@@ -595,6 +600,19 @@ an in-crate test utility ([§dd-arch:span-tiling], [§dd-dr:tree-validation]).
   misuse is caught in **every build** by the always-on `TreeTag` in `NodeId`
   identity ([§dd-dr:tree-tags], superseding the debug-only scheme of
   [§dd-dr:node-id-provenance]).
+- **Key-value lists are read as a view** ([§dd-dr:keyvals-tree-shape]): `extract` helpers
+  that split content build trees, but `keyvals_argument(node, index)` finds the entries that
+  `KeyValsArgumentParser` recorded ([§dd-arch:constructs]) and copies nothing. It answers
+  `KeyValsArgument::Plain` (content nodes) or `KeyValsArgument::List` (a `ParsedKeyVals`),
+  told apart by the content designation. `ParsedKeyVals`, `ParsedKeyValEntry` and
+  `ParsedKeyValValue` are `Copy` wrappers over `NodeRef`s: key nodes and key text, the
+  value's argument spec, region, content and ext. A value that is itself a list is read with
+  `keyvals_argument(value.node(), 0)`; `parsed_keyvals` is the reader of a node that is
+  known to be a list group. The structure is checked from node data, never from spans, so
+  a restaged list still reads. The tree does not record the separators: a `Chars` node
+  among the entries is accepted if its non-whitespace characters are one and the same
+  character throughout the list. Comments are skipped, and any other node there that is
+  not an entry is `ExtractError::UnexpectedContent`.
 - Indices are `u32` behind a private newtype; the one safeguard that matters is the
   checked conversion at the single mint site.
 - **Annotations are consumer-owned** ([§dd-dr:node-annotations]): the `A` in
@@ -686,7 +704,7 @@ transformation topic ([§dd-dr:transform]): [§dd-dr:node-annotations],
 [§dd-dr:recompose], [§dd-dr:recompose-machinery], [§dd-dr:recompose-concat-map],
 [§dd-dr:visit-engine], [§dd-dr:staged-content-copy],
 [§dd-dr:slot-roles], [§dd-dr:input-attachment], [§dd-dr:tree-navigation],
-[§dd-dr:invocation-syntax], [§dd-dr:extract-annotations].
+[§dd-dr:invocation-syntax], [§dd-dr:extract-annotations], [§dd-dr:keyvals-tree-shape].
 
 ## Span tiling [§dd-arch:span-tiling]
 
@@ -929,7 +947,8 @@ returns (nodes, StopCause) — the caller interprets the ending.
   expression, multi-delimiter `any_of`, chars-group, embellishments, tack-on fields,
   verbatim, terminated (content ended by a terminator string, read under the
   argument's own state with the terminator as the expected group close,
-  [§dd-dr:terminated-argument])), `EnvironmentBodyParser`, `ExpressionParser` — the
+  [§dd-dr:terminated-argument]), key-value lists (below)), `EnvironmentBodyParser`,
+  `ExpressionParser` — the
   parity survey and its per-parser decisions: [§dd-dr:parity-gap-list],
   [§dd-dr:parity-parsers]. (No
   `CommentParser`: whole-comment tokens made it vestigial.) An argument parser owns
@@ -942,13 +961,45 @@ returns (nodes, StopCause) — the caller interprets the ending.
   everything else inherited), so a specials trigger, group opener or command escape
   cannot claim a marker character, while the leading noise and the expression after a
   marker parse under the argument's own state ([§dd-dr:marker-scan-state]).
-- **Key-value arguments — decided, implementation pending on a work branch** (replace
-  this bullet by the description of what was built): `KeyValsArgumentParser` reads a
-  delimited argument once, by stretches that end at top-level separator characters,
-  calls the `ArgumentSpec` of each key for its value, and stages entry groups whose
-  values are standalone-arguments nodes — `Callable` nodes with an empty name; a paired
-  `extract` reader returns a borrowed view ([§dd-dr:keyvals-argument],
-  [§dd-dr:keyvals-tree-shape], [§dd-dr:standalone-arguments]).
+- **Key-value arguments** ([§dd-dr:keyvals-argument]): `KeyValsArgumentParser` reads a
+  delimited list (`[width=5cm, draft]`; a comma list is the case without a key-value
+  separator) in one pass and records its structure in the tree.
+  - *Stretches.* The content loop runs under the list's interior state up to the next
+    separator — a `Char` token of that state, matched by a token stop predicate — or the
+    end of the list. A stretch is a key; a stretch of noise alone makes no entry, unless
+    a key-value separator follows it (then the key is empty, if the list trims keys). A
+    separator inside a group or an invocation is content. Every stretch and every value
+    starts from the interior state, so no state effect crosses entries. A specials token
+    that hides a separator from the list is a `SeparatorReadAsSpecials` warning.
+  - *The plain form* (`with_plain_form`): an argument whose first stretch ends at the end
+    of the list is a plain value, with the nodes and the content designation of
+    `OptionalGroupArgumentParser`. The list's group is staged by the parser itself, not by
+    the driver's `make_group_parser`.
+  - *Values.* Right after the key-value separator, the parser of the key's `ArgumentSpec`
+    runs under the interior state plus the spec's delta. `KeyValsValueArgumentParser` is
+    the default: one group of the configured kind (`KeyValsValueGroup`), or plain content
+    up to the entry separator. After a value only noise may precede the end of the entry;
+    anything else is `UnexpectedContentAfterValue`, and the nodes up to the next entry
+    separator stay in the entry.
+  - *Trimming* moves the noise at the ends of keys and values out of them, and cuts a
+    `Chars` node where whitespace is merged with other characters. In a language that
+    obeys span tiling, owned text is never cut.
+  - *Depth.* The interior runs as a private construct through `parse_construct`, as a
+    group does, so the descent guard counts nested lists.
+- **The tree of a list** ([§dd-dr:keyvals-tree-shape]): the argument's group holds
+  entries, separator `Chars` nodes and noise. An entry is an untyped group with empty
+  delimiters whose first child is the key, another such group; a value follows as a
+  standalone-arguments node. The argument's content designation is the group node itself
+  for a list, and the children of a group for a plain value. The reader is
+  `extract::keyvals_argument` ([§dd-arch:nodes]).
+- **Arguments on their own** ([§dd-dr:standalone-arguments]) are a `Callable` node with an
+  empty name, whose children are exactly its argument regions. The language supplies its
+  callable type and syntax record (`StandaloneArgumentsForm`). Its spec is a
+  `StandaloneArgumentsSpec`, created during the parse: it holds the argument specs and the
+  *owner*, the callable spec whose arguments were being parsed. A parser reads the owner
+  from `cx.arguments_owner()`. `parse_declared_arguments` sets it around each argument; an
+  invocation parser that calls argument parsers itself does so with
+  `cx.with_arguments_owner`.
 
 Decisions behind this section (full topic: [§dd-dr:parsers-engine]): [§dd-dr:parse-context],
 [§dd-dr:no-context-source] (no source handle; spans and positions come from the reader),
@@ -961,7 +1012,7 @@ Decisions behind this section (full topic: [§dd-dr:parsers-engine]): [§dd-dr:p
 guard, the boxed pass-through delta), [§dd-dr:emptiness-surface],
 [§dd-dr:parity-gap-list], [§dd-dr:parity-parsers], [§dd-dr:expression-fallback],
 [§dd-dr:argument-adjacency], [§dd-dr:terminated-argument], [§dd-dr:marker-scan-state],
-[§dd-dr:keyvals-argument], [§dd-dr:keyvals-tree-shape].
+[§dd-dr:keyvals-argument], [§dd-dr:keyvals-tree-shape], [§dd-dr:standalone-arguments].
 
 ## Engine and sessions [§dd-arch:engine]
 
@@ -982,7 +1033,8 @@ names; both construction sites, the root parse and each attached source, go thro
 one override retokenizes a whole parse — [§dd-dr:tokenization],
 [§dd-dr:token-reader-hook]), construct-parser
 provision (`make_nodes_parser`/`make_group_parser`/`make_invocation_parser`
-interception; one override applies to every descent site through the `cx` wrappers),
+interception; one override applies to every descent site through the `cx` wrappers — a
+parser that stages a group of its own is no such site, [§dd-arch:constructs]),
 the group descent-delta channel (`group_interior_delta` — the math plug is one line of
 mode-bearing data), the context-dependent event lowering (`resolve_state_event` over
 the lent enclosing-state stack; [§dd-dr:enclosing-state-stack]), the `Recovery`
@@ -1026,7 +1078,8 @@ the diagnostics retention cap per parse (`diagnostics_limit()`).
 
 **`ParserSession` is pure per-parse scratch**: the node builder, the diagnostics sink,
 the live frame stack, the enclosing-state stack (lent to `resolve_state_event`;
-dies with the session), the derivation memo, the per-parse `DescentGuard` instance
+dies with the session), the stack of arguments owners ([§dd-dr:standalone-arguments]),
+the derivation memo, the per-parse `DescentGuard` instance
 ([§dd-dr:descent-guard]), and `L::SessionExt` (the parse-global
 mutable extension). Session-mediated derivation is the in-parse standard
 ([§dd-dr:session-derivation]): `derived_state` is data-equivalent to
@@ -1207,12 +1260,19 @@ session-scoped in Rust code; a session reads then appends. Every read is fail-cl
 validation of untrusted input; the developer description of the serialized form is
 `dev-docs/serialize_schema.md`.
 
-**Decided, implementation pending on a work branch** (replace this paragraph by the
-description of what was built): a spec created at parse time for arguments on their own
-(`StandaloneArgumentsSpec`) travels as a reference to its *owner* — the callable spec
-whose arguments were being parsed — plus one opaque value per argument spec, which the
-owner and its argument parsers write and resolve; the engine, the tree driver and the
-tree format are untouched ([§dd-dr:standalone-arguments]).
+The spec of arguments on their own (`StandaloneArgumentsSpec`, [§dd-arch:constructs]) is
+created during a parse, so no provider holds it. It is written **through its owner**, as
+the specs-table object `core.standalone-arguments-spec`: a reference to the owner's entry
+plus one opaque value per argument spec. Two pairs of defaulted hooks write and resolve
+these values. `CallableSpec::serialize_owned_argument_spec` /
+`deserialize_owned_argument_spec` look among the owner's declared arguments, then ask
+their parsers; `ArgumentParser::serialize_nested_argument_spec` /
+`deserialize_nested_argument_spec` answer for a parser that holds argument specs of its
+own. The key-value parser answers with the key, and through its value specs for a list
+that is itself a value. Reading returns the very argument specs that the reading side's
+owner holds, and a language declares nothing for them. A missing owner and an argument
+spec that cannot be identified or resolved are typed errors. The session engine and the
+tree format know nothing of lists or owners ([§dd-dr:standalone-arguments]).
 
 Decisions behind this section (full topic: [§dd-dr:serialization]):
 [§dd-dr:serialize-capability-traits], [§dd-dr:instance-not-lookup],
@@ -1388,7 +1448,9 @@ privileged concepts, and the pattern FLM will follow (as a separate crate).
   configured standard parsers ([§dd-dr:argument-specs-factory],
   [§dd-dr:argument-specs-list-primary], [§dd-dr:expression-fallback]; the
   `BracedOnly` word code is the fallback-off content-class group,
-  [§dd-dr:argument-factory-additions]).
+  [§dd-dr:argument-factory-additions]). Key-value lists have no code; they are configured
+  as parsers, with `standalone_arguments_form()` — the specials form — as the family's
+  answer for a value node ([§dd-dr:standalone-arguments]).
 - **`NodeRef` sugar** is inherent on `NodeRef` for any family member
   (`impl<LLL: LatexlikeLang> …`: `is_math_group`, `math_form`, `macro_name`,
   `environment_name`, `specials_name`, and `post_space` over the
@@ -1439,4 +1501,5 @@ event),
 [§dd-dr:argument-specs-list-primary], [§dd-dr:expression-fallback],
 [§dd-dr:paragraph-break-style], [§dd-dr:acceptance-suite],
 [§dd-dr:begin-composition], [§dd-dr:environment-after-effects] (the
-`LatexlikeParseDriver` supertrait and its environment after-effects filter).
+`LatexlikeParseDriver` supertrait and its environment after-effects filter),
+[§dd-dr:standalone-arguments] (the specials form of arguments on their own).

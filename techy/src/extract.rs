@@ -1480,8 +1480,9 @@ impl<L: Lang, B> fmt::Debug for KeyValEntry<'_, L, B> {
 // --- keyvals_argument / parsed_keyvals --------------------------------------------------
 //
 // The readers of the tree that `KeyValsArgumentParser` records
-// ([§dd-dr:keyvals-tree-shape]). `parsed_keyvals` checks the structure once; the views
-// then find their nodes again on every call, which is what keeps them `Copy`.
+// ([§dd-dr:keyvals-tree-shape]). `parsed_keyvals` checks the structure once. `ParsedKeyVals`
+// keeps only the list node and finds its entries again on every call, so that it can be
+// `Copy`.
 
 /// What a key-value argument holds: a list of entries, or a plain value.
 ///

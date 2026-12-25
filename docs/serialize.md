@@ -125,6 +125,108 @@ let continuation = reader.take_segment_with_main(position)?;   // the stream's n
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
+## Arguments on their own
+
+A spec that holds argument parsers has no serialized description. It is written as
+a reference, *definition such-and-such of package so-and-so*, which the reading
+program resolves to its own instance. The value of a key in a
+[key-value list](crate::guide::specs#key-value-arguments) seems to break this rule:
+its spec, a [`StandaloneArgumentsSpec`](crate::core::specs::StandaloneArgumentsSpec),
+is created during the parse, so no package holds it. It is written through its
+**owner**, the spec of the callable whose argument the list is: a reference to the
+owner, and for each argument spec a short value by which the owner finds it again,
+such as *argument 0, key `mark`*. After reading, the node of the value refers to the
+very argument spec that the reading program's own definition holds for the key.
+
+You declare nothing for this, neither per key nor per list. The owner itself must be
+serializable, as any spec with arguments must be. For the preset's spec types, this
+means that its package is built with
+[`Package::new_shared`](crate::core::specs::Package::new_shared) and that the spec
+carries the stamp of this package. The one-line definitions add the stamp by
+themselves, but a macro with a key-value argument is inserted as a value, so you add
+it:
+
+```rust
+# use std::sync::Arc;
+# use techy::core::constructs::{KeyValsArgumentParser, KeyValsSyntax, KeyValsValueGroup};
+# use techy::core::specs::{ArgumentSpec, Package};
+# use techy::core::{Language, ParsingState};
+# use techy::error::Recovery;
+# use techy::extract::{self, KeyValsArgument};
+# use techy::latexlike::{
+#     argument_specs, standalone_arguments_form, CallableType, GroupType, Latexlike,
+#     LatexlikeDriver, MacroSpec,
+# };
+# use techy::serialize::{ParseResultSerialization, SerdeSession};
+# let mark = argument_specs(["s"])?.remove(0);
+# let options = KeyValsArgumentParser::new(
+#     GroupType::Content,
+#     KeyValsSyntax::new(KeyValsValueGroup::Class(GroupType::Content)),
+# )
+# .with_standalone_arguments_form(standalone_arguments_form())
+# .with_key("mark", Arc::clone(&mark));
+# let options = Arc::new(ArgumentSpec::new(options, "options"));
+let package = Package::<Latexlike>::new_shared("mydefs", |package| {
+    let stamp = package.provenance_for(CallableType::Macro, "plot").expect("a shared package");
+    let plot = MacroSpec::new(vec![options]).with_provenance(stamp);
+    package.insert(CallableType::Macro, "plot", plot);
+});
+# let language: Language<Latexlike> = Language::new(
+#     LatexlikeDriver::new(Recovery::Strict),
+#     ParsingState::lang_initial_with_packages([package])?,
+# );
+# let result = Arc::new(language.parse(r"\plot{mark=*, draft}")?);
+# let mut writer = SerdeSession::<Latexlike>::new();
+# let position = writer.serialize_parse_result(&result)?;
+# let mut known = techy::serialize::KnownProviders::<Latexlike>::new();
+# for provider in language.initial_state().scopes().providers() { known.insert(Arc::clone(provider)); }
+# let mut reader = SerdeSession::<Latexlike>::new();
+# reader.set_user_data(known);
+# techy::latexlike::serialize::register(&mut reader)?;
+# let (_, index) = reader.push_segment(writer.take_segment_with_main(position)?)?.unwrap();
+# let parse_results = reader.standard_tables().unwrap().parse_results;
+# let result = reader.parse_result(parse_results.position(index))?;
+# let plot = result.tree.root().child(0).unwrap();
+# let Some(KeyValsArgument::List(list)) = extract::keyvals_argument(plot, 0)? else { panic!() };
+# assert!(Arc::ptr_eq(list.get("mark").unwrap().value().unwrap().spec(), &mark));
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+Behind this are four methods with default implementations, in two pairs. **Nobody has
+to implement them, unless a parser reads with argument specs that are not the declared
+ones of the callable:**
+
+- **An argument parser of yours that holds argument specs** and records parts of its
+  argument with them, as `KeyValsArgumentParser` does for its keys, overrides
+  [`ArgumentParser::serialize_nested_argument_spec`](crate::core::constructs::ArgumentParser::serialize_nested_argument_spec)
+  and
+  [`deserialize_nested_argument_spec`](crate::core::constructs::ArgumentParser::deserialize_nested_argument_spec).
+  It must hold these argument specs. One that it creates anew in every parse cannot be
+  found again.
+- **A callable spec of yours that owns such arguments** although no declared argument of
+  it leads to their argument specs, for instance because its construct parser reads them
+  directly, overrides
+  [`CallableSpec::serialize_owned_argument_spec`](crate::core::specs::CallableSpec::serialize_owned_argument_spec)
+  and
+  [`deserialize_owned_argument_spec`](crate::core::specs::CallableSpec::deserialize_owned_argument_spec).
+  The default finds the declared arguments, and what their parsers find with the first
+  pair.
+
+What can go wrong, in both directions:
+
+- Writing:
+  [`SerializeError::MissingArgumentsOwner`](crate::serialize::SerializeError::MissingArgumentsOwner)
+  if the arguments were parsed outside any argument and no owner was
+  [announced](crate::guide::custom_lang#arguments-on-their-own), and
+  [`SerializeError::UnidentifiedArgumentSpec`](crate::serialize::SerializeError::UnidentifiedArgumentSpec)
+  if the owner does not find an argument spec. A missing stamp on the owner is
+  [`SerializeError::MissingProvenance`](crate::serialize::SerializeError::MissingProvenance),
+  as for every spec.
+- Reading:
+  [`DeserializeError::UnresolvedArgumentSpec`](crate::serialize::DeserializeError::UnresolvedArgumentSpec)
+  if the definition of the reading program has no such argument spec, for instance
+  because a key was removed from its list since the data was written.
+
 ## Where to read on
 
 A parse read back is a new tree over the same shared sources, states, and spec

@@ -702,7 +702,6 @@ impl<L: Lang> CallableSpec<L> for StandaloneArgumentsSpec<L> {
     /// [`ImplementationError`](crate::core::constructs::ImplementationError) at the
     /// invocation: no invocation stands for this spec, so a name that resolves to it is a
     /// fault of the program that stored it under that name.
-    #[allow(clippy::type_complexity)]
     fn make_invocation_parser<'a>(
         &'a self,
         invocation: Invocation<'a, L>,

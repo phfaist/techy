@@ -18,15 +18,15 @@ modules are `pub(crate)` and invisible to public paths:
 
 - **techy::source**: Source model (Source, SourceSpan, Span, SourceProvenance, LineIndex, LineIndexCache, TextContent, SourceResolver, the include-chain helpers)
 - **techy::error**: Diagnostics (Diagnostic, Diagnostics, ParseError, Severity, Recovery; the DiagnosticInfo/ToDiagnosticValue derives)
-- **techy::extract**: Extraction helpers over parsed trees (SplitAtChars, KeyVals, free fns; the producers mint output annotations via per-part callbacks)
+- **techy::extract**: Extraction helpers over parsed trees (SplitAtChars, KeyVals, free fns; the producers mint output annotations via per-part callbacks; the key-value argument reader — `keyvals_argument`/`parsed_keyvals`, KeyValsArgument, ParsedKeyVals/ParsedKeyValEntry/ParsedKeyValValue — returns a borrowed view)
 - **techy::transform**: Tree→tree transformation — the streaming restage driver (TreeRestager, RestageVisitor, Restage, RestageContext + region ops, RestagedArgument/RestagedSlot, RestageError)
 - **techy::visit**: Read-only structural traversal (TreeWalker, NodeVisitor, VisitFlow, VisitContext, WalkError; the walk is role-blind and depth-guarded)
 - **techy::recompose**: Tree→value recomposition — the meaning-free piece fold (TreeRecomposer, Recomposer, Recompose::{Emit, Concat(ConcatPieces)}, ComposePiece, RecomposeContext + region ops, RecomposeError, core_source_instruction)
 - **techy::serialize**: Serialization to and from a format-independent value model (SerialValue, SerialIndex + `serial_index!`; SerdeSession, Segment, ObjectSerdeDriver, TableHandle; the SerializableObject/DeserializableObject traits with the SerializableLang opt-in; KnownProviders; the `serde` feature gates rendering only — `to_value`/`from_value`); the preset's opt-in is `latexlike::serialize`
 - **techy::core**: The flat machinery hub — Lang/state (Lang, ParsingState, ParsingStateDelta, TrivialLang), engine (Language + `parse()`, ParseDriver, ParserSession, ParseResult, Frame/FrameTitle/FrameRole)
 - **techy::core::token**: The tokenization library (Tokenization/StdTokenization — the per-language bundle behind the `Token<L>`/`StreamPosition<L>` aliases, StdToken, TokenKind, TokenEdge; TokenReader, StdTokenReader; the scan helpers — `skip_whitespace`, `scan_paragraph_break`, `scan_group_delimiter`, `command_rule_at`, `scan_command`, `scan_comment`, `scan_specials_trigger` — and their match values GroupDelimiterMatch/CommandMatch/CommentMatch; TokenRules and its per-feature blocks with the matching *Overrides and the PrefixTable/TriggerChars caches; SpecialsMatch/SpecialsScanError; the TokenError family)
-- **techy::core::specs**: Defining callables (CallableSpec, StdCallableSpec, ArgumentSpec; SpecsProvider, Package, Scope, ScopeStack; the command-resolution family)
-- **techy::core::constructs**: Construct parsers (ConstructParser trait + standard parsers, ArgumentParser, their diagnostic conditions)
+- **techy::core::specs**: Defining callables (CallableSpec, StdCallableSpec, StandaloneArgumentsSpec, ArgumentSpec; SpecsProvider, Package, Scope, ScopeStack; the command-resolution family)
+- **techy::core::constructs**: Construct parsers (ConstructParser trait + standard parsers, ArgumentParser, their diagnostic conditions; the key-value argument family — KeyValsArgumentParser, KeyValsValueArgumentParser, KeyValsSyntax, KeyValsValueGroup, StandaloneArgumentsForm)
 - **techy::core::node**: AST storage (NodeTree, NodeKind, NodeRef, GroupData, CallableData, CommentData, NodeTreeBuilder)
 - **techy::latexlike**: The LaTeX-behavior preset (Latexlike lang, LatexlikeDriver, preset specs, the SourceRecomposer source re-emission; `latexlike::minidefs` = the opt-in toy `minilatex` package)
 

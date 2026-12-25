@@ -605,7 +605,8 @@ The [`extract`](crate::extract) helpers answer the everyday
 "give me the *text*" questions. `content_as_chars` flattens chars and groups (and
 fails honestly on anything that is not text); `split_at_chars` splits a node list at
 a separator with grouped content protected; `parse_keyval` reads
-`key=value,…` content. The `_drop_annotations` spellings used below are the
+`key=value,…` content; `keyvals_argument` returns a key-value list that the parser
+itself recorded. The `_drop_annotations` spellings used below are the
 plain-output shorthands (the bare names take an annotation-minting callback — see
 the [`extract`](crate::extract) module docs):
 
@@ -675,6 +676,107 @@ assert_eq!(width.value().unwrap().source_text(), Some("5cm"));
 let label = keyvals.get("label").unwrap();
 assert_eq!(label.value_content().unwrap().source_text(), Some("fig,main"));
 ```
+
+`parse_keyval` splits content that was parsed as ordinary nodes, and returns copies.
+For an argument that you declare yourself, there is a better way: let the parser read
+the list. [`KeyValsArgumentParser`](crate::core::constructs::KeyValsArgumentParser)
+([how to configure it](crate::guide::specs#key-value-arguments)) records the entries
+in the document's tree, and
+[`extract::keyvals_argument`](crate::extract::keyvals_argument) finds them there.
+Every key can then have a value parser of its own, a list inside the list included.
+The parser accepts every key, so the program that reads the list decides which ones
+it knows:
+
+```rust
+use std::sync::Arc;
+use techy::core::constructs::{KeyValsArgumentParser, KeyValsSyntax, KeyValsValueGroup};
+use techy::core::specs::{ArgumentSpec, Package};
+use techy::core::token::GroupRule;
+use techy::core::{Language, ParsingState};
+use techy::error::Recovery;
+use techy::extract::{self, KeyValsArgument};
+use techy::latexlike::{
+    argument_specs, standalone_arguments_form, CallableType, GroupType, Latexlike,
+    LatexlikeDriver, MacroSpec,
+};
+
+let pair = |open: &str, close: &str| {
+    Arc::new(GroupRule { group_type: GroupType::Content, open: open.into(), close: close.into() })
+};
+let syntax = || KeyValsSyntax::new(KeyValsValueGroup::Rules(vec![pair("{", "}")]));
+
+// The value of `style` is a list of its own, in braces.
+let style = KeyValsArgumentParser::new(GroupType::Content, syntax())
+    .with_standalone_arguments_form(standalone_arguments_form());
+// The value of `mark` is an optional star.
+let mark = argument_specs(["s"]).unwrap().remove(0);
+// The argument: an optional `[…]`, with a list or simply a tag in it.
+let options = KeyValsArgumentParser::any_of([pair("[", "]")], syntax())
+    .optional()
+    .with_plain_form(Some(GroupType::Content))
+    .with_standalone_arguments_form(standalone_arguments_form())
+    .with_key("style", Arc::new(ArgumentSpec::new(style, "style")))
+    .with_key("mark", mark);
+
+let mut package: Package<Latexlike> = Package::new("mydefs");
+package.insert(
+    CallableType::Macro,
+    "item",
+    MacroSpec::new(vec![Arc::new(ArgumentSpec::new(options, "options"))]),
+);
+let language: Language<Latexlike> = Language::new(
+    LatexlikeDriver::new(Recovery::Strict),
+    ParsingState::lang_initial_with_packages([package]).expect("seed state"),
+);
+
+let input = r"\item[tag = {A, B}, style={color=red, bold}, note=, mark=, draft, colour=x]";
+let result = language.parse(input).unwrap();
+let item = result.tree.root().child(0).unwrap();
+let Some(KeyValsArgument::List(options)) = extract::keyvals_argument(item, 0).unwrap() else {
+    panic!("this argument is a list")
+};
+
+let mut unknown = Vec::new();
+for entry in options.iter() {
+    // `None`: a bare key, or a value whose parser reported it as absent.
+    let content = entry.value().and_then(|value| value.content());
+    match &*entry.key().unwrap() {
+        // `source_text()` works as for any node of the document.
+        "tag" => assert_eq!(content.unwrap().source_text(), Some("A, B")),
+        // A value that is a list: the same reader, on the node of the value.
+        "style" => {
+            let value = entry.value().unwrap().node();
+            let Some(KeyValsArgument::List(style)) = extract::keyvals_argument(value, 0).unwrap()
+            else {
+                panic!("this value is a list")
+            };
+            let color = style.get("color").unwrap().value().unwrap();
+            assert_eq!(color.content().unwrap().source_text(), Some("red"));
+            assert!(style.get("bold").is_some());
+        }
+        // `note=`: a value, and there is nothing in it.
+        "note" => assert!(content.unwrap().is_empty()),
+        // `mark=`: a value, but no star was found.
+        "mark" => assert!(!entry.value().unwrap().is_provided()),
+        // `draft`: no value at all.
+        "draft" => assert!(entry.value().is_none()),
+        // The nodes are the document's own, so their spans locate the problem.
+        _ => unknown.push(entry.key_node().span_content()),
+    }
+}
+assert_eq!(unknown, ["colour"]);
+
+// No separator at the top level: a plain value.
+let result = language.parse(r"\item[My tag]").unwrap();
+let item = result.tree.root().child(0).unwrap();
+let Some(KeyValsArgument::Plain(tag)) = extract::keyvals_argument(item, 0).unwrap() else {
+    panic!("this argument is a plain value")
+};
+assert_eq!(tag.source_text(), Some("My tag"));
+```
+
+[Node trees](crate::guide::node_trees#key-value-lists) compares the two ways and shows
+how a recorded list looks in the tree.
 
 ## Transforming and recomposing
 

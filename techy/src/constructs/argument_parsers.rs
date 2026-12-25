@@ -16,7 +16,7 @@
 //! the same way. Delimited verbatim arguments (`\verb|…|`) have their own parser,
 //! [`VerbatimArgumentParser`](super::VerbatimArgumentParser).
 //!
-//! These are the parsers the latexlike argument codes select: `"m"` and `"{"` build a
+//! The latexlike argument codes select most of these parsers: `"m"` and `"{"` build a
 //! [`GroupArgumentParser`], `"o"` and `"["` an [`OptionalGroupArgumentParser`], `"s"`
 //! and `"*"` a [`MarkerArgumentParser`], `"r()"` a [`GroupArgumentParser`] delimited by
 //! `(`…`)`. The complete code table is on
@@ -305,10 +305,12 @@ pub fn scan_argument_noise<'s, L: Lang>(
 /// single-character command takes no post-space, so `\\ [x]` is not — the line-break
 /// idiom this requirement exists for, where `[x]` is content rather than an argument.
 ///
-/// Used by the group argument parsers' `require_adjacent` opt-in
-/// ([`GroupArgumentParser::require_adjacent`],
-/// [`OptionalGroupArgumentParser::require_adjacent`]); custom [`ArgumentParser`]
-/// implementations with the same requirement use it in place of the noise scan.
+/// Used by the `require_adjacent` opt-in of the group argument parsers and of the
+/// key-value list ([`GroupArgumentParser::require_adjacent`],
+/// [`OptionalGroupArgumentParser::require_adjacent`],
+/// [`KeyValsArgumentParser::require_adjacent`](super::KeyValsArgumentParser::require_adjacent));
+/// custom [`ArgumentParser`] implementations with the same requirement use it in place of
+/// the noise scan.
 pub fn peek_adjacent_argument<'s, L: Lang>(
     cx: &mut ParseContext<'_, 's, L>,
 ) -> ConstructParserResult<L, ArgumentNoise<L>> {
@@ -771,9 +773,9 @@ pub struct GroupArgumentParser<L: Lang> {
     require_adjacent: bool,
 }
 
-/// The two delimited forms of [`GroupArgumentParser`] (see the type docs). `Rules` holds
-/// one minted rule per acceptable delimiter pair; a single-element list is the
-/// `r<c1><c2>` argument code.
+/// The two delimited forms of [`GroupArgumentParser`] (see the type docs) and of
+/// [`KeyValsArgumentParser`](super::KeyValsArgumentParser). `Rules` holds one minted rule
+/// per acceptable delimiter pair; a single-element list is the `r<c1><c2>` argument code.
 pub(super) enum GroupArgumentForm<L: Lang> {
     Class(L::GroupTypeId),
     Rules(Vec<Arc<GroupRule<L>>>),
@@ -989,7 +991,8 @@ pub(super) struct MintedGroupMatch<L: Lang> {
 }
 
 /// The shared minted-delimiter probe of the rule-form argument parsers
-/// ([`GroupArgumentParser::any_of`], [`OptionalGroupArgumentParser`]): peek under a
+/// ([`GroupArgumentParser::any_of`], [`OptionalGroupArgumentParser`],
+/// [`KeyValsArgumentParser::any_of`](super::KeyValsArgumentParser::any_of)): peek under a
 /// derived state with **all** of `rules` installed as temporary group rules, and
 /// report whether one of them opens right here (`Arc` identity — the delta supplied
 /// exactly these `Arc`s). Nothing is consumed either way.

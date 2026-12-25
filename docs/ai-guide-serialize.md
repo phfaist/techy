@@ -136,13 +136,15 @@ Write: [`SerializeError`](crate::serialize::SerializeError) — `Unsupported`
 parser-holding spec built outside `Package::new_shared`), `ProviderDropped`
 (stamp's package no longer alive), `ArgumentSpecOutOfBand` (an argument's spec
 is not one of the callable's declared ones and the spec type has no override),
-`ReferenceCycle`, `Value(NestingTooDeep)`, all wrapped as `InTable {table,
+`MissingArgumentsOwner` / `UnidentifiedArgumentSpec`
+([arguments on their own](#arguments-on-their-own)), `ReferenceCycle`, `Value(NestingTooDeep)`, all wrapped as `InTable {table,
 cause}` / `InNode {index, cause}` naming where. Read:
 [`DeserializeError`](crate::serialize::DeserializeError) — `UnsupportedVersion`,
 `ProfileMismatch`, `SegmentOutOfOrder` (skipped/repeated segment or wrong
 stream), `UnemittedEntries` (push while entries pending emission),
 `UnknownIdentifier`, `MissingProvider`/`MissingDefinition` (environment lacks
-it), `IndexOutOfRange`/`WrongTable` (bad reference), `SpanOutOfBounds`,
+it), `UnresolvedArgumentSpec` (the reader's definition has no such argument spec,
+e.g. a key removed from a key-value list), `IndexOutOfRange`/`WrongTable` (bad reference), `SpanOutOfBounds`,
 `FeatureAbsent` (state uses a token feature the reading language lacks),
 `Value(_)` (shape), wrapped in `InEntry {table, index, cause}` / `InNode`. A
 failed `push_segment` leaves the session unchanged. Setup:
@@ -183,6 +185,71 @@ wire input.
 - **Vocabulary not yet frozen**: `Segment::VERSION` = 1; layout may still change
   incompatibly before it is declared final.
 
+## Arguments on their own
+
+The spec of a value in a
+[key-value list](crate::guide::ai_guide_definitions#key-value-arguments) (a
+[`StandaloneArgumentsSpec`](crate::core::specs::StandaloneArgumentsSpec), wire
+identifier `core.standalone-arguments-spec`) is created during the parse, so no
+package holds it. It is written as a reference to its **owner** (the spec of the
+callable whose argument the list is) plus, per argument spec, a value by which the
+owner finds that spec again; reading returns the very `Arc<ArgumentSpec>` of the
+reader's own definition. Nothing is declared per key or per list; the reader is
+part of `register_core_readers`.
+
+**The owner must be serializable.** A macro with a key-value argument is inserted as
+a value, so stamp it yourself (`define_macro` stamps, `insert` does not); otherwise
+writing is `MissingProvenance`:
+
+```rust
+use std::sync::Arc;
+use techy::core::constructs::{KeyValsArgumentParser, KeyValsSyntax, KeyValsValueGroup};
+use techy::core::specs::{ArgumentSpec, Package};
+use techy::core::{Language, ParsingState};
+use techy::error::Recovery;
+use techy::latexlike::{
+    standalone_arguments_form, CallableType, GroupType, Latexlike, LatexlikeDriver, MacroSpec,
+};
+use techy::serialize::{ParseResultSerialization, SerdeSession};
+
+let options = KeyValsArgumentParser::new(
+    GroupType::Content,
+    KeyValsSyntax::new(KeyValsValueGroup::Class(GroupType::Content)),
+)
+.with_standalone_arguments_form(standalone_arguments_form());
+let options = Arc::new(ArgumentSpec::new(options, "options"));
+let package = Package::<Latexlike>::new_shared("mydefs", |package| {
+    let stamp = package.provenance_for(CallableType::Macro, "plot").expect("a shared package");
+    let plot = MacroSpec::new(vec![options]).with_provenance(stamp);
+    package.insert(CallableType::Macro, "plot", plot);
+});
+let language: Language<Latexlike> = Language::new(
+    LatexlikeDriver::new(Recovery::Strict),
+    ParsingState::lang_initial_with_packages([package])?,
+);
+let result = Arc::new(language.parse(r"\plot{width=5cm, draft}")?);
+let mut writer = SerdeSession::<Latexlike>::new();
+writer.serialize_parse_result(&result)?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+Two pairs of defaulted hooks; override both methods of a pair or neither:
+
+| Hooks | Override when |
+|---|---|
+| [`ArgumentParser::serialize_nested_argument_spec`](crate::core::constructs::ArgumentParser::serialize_nested_argument_spec) (`Ok(None)` = not one of mine) / [`deserialize_nested_argument_spec`](crate::core::constructs::ArgumentParser::deserialize_nested_argument_spec) | your argument parser holds argument specs and records parts of its argument with them (as `KeyValsArgumentParser` does) |
+| [`CallableSpec::serialize_owned_argument_spec`](crate::core::specs::CallableSpec::serialize_owned_argument_spec) / [`deserialize_owned_argument_spec`](crate::core::specs::CallableSpec::deserialize_owned_argument_spec) | your callable spec owns such arguments, but neither its declared arguments nor their parsers lead to the argument specs. The default covers both of these |
+
+Compare argument specs with `Arc::ptr_eq`, write a name or index (not a
+description), and return a clone of the held `Arc` when reading. A parser that
+creates its argument specs anew in every parse cannot be supported.
+
+| Error | Cause |
+|---|---|
+| [`SerializeError::MissingArgumentsOwner`](crate::serialize::SerializeError::MissingArgumentsOwner) | parsed outside any argument with no owner [announced](crate::guide::ai_guide_custom_lang#arguments-on-their-own) |
+| [`SerializeError::UnidentifiedArgumentSpec`](crate::serialize::SerializeError::UnidentifiedArgumentSpec) | the owner does not find the argument spec: wrong owner (a takeover parser that did not announce its own), or hooks not overridden |
+| [`DeserializeError::UnresolvedArgumentSpec`](crate::serialize::DeserializeError::UnresolvedArgumentSpec) | the reader's definition is configured differently (key or argument missing) |
+
 ## Opting in a language or framework of your own
 
 Owed: (a) an empty `impl SerializableLang for MyLang {}` — its bounds require
@@ -217,7 +284,8 @@ so specs get their [`SpecProvenance`](crate::core::specs::SpecProvenance) stamp
 ([`provenance_for`](crate::core::specs::Package::provenance_for), a
 `with_provenance`-style setter on your spec types, and a
 [`CallableSpec::provenance`](crate::core::specs::CallableSpec::provenance) override
-returning the stamp); (f) only for a payload that is
+returning the stamp; a parser that holds argument specs of its own also overrides the
+hooks of [arguments on their own](#arguments-on-their-own)); (f) only for a payload that is
 already a serde type, under feature `serde`: `#[derive(Serialize, Deserialize)]` +
 explicit `#[serde(rename = …)]` + `#[serde(deny_unknown_fields)]`, with
 `#[serde(skip_serializing_if = "Option::is_none")]` + `#[serde(default)]` on `Option`

@@ -162,7 +162,8 @@ pub struct KeyNotPlainCharacters;
 /// begin with the entry separator, because the key-value separator has no meaning there. It
 /// is not recorded for an argument that turns out to be a plain value
 /// ([`with_plain_form`](KeyValsArgumentParser::with_plain_form)), nor for specials that
-/// only the parsing state of one value declares.
+/// only the parsing state of one value declares. Specials that stand right after a value are
+/// reported as [`UnexpectedContentAfterValue`] instead.
 ///
 /// The warning does not change the result of the parse, and does not stop a strict parse.
 #[derive(Debug, Clone, PartialEq, Eq, DiagnosticInfo)]
@@ -216,6 +217,11 @@ pub struct KeyValsSyntax<L: Lang> {
     /// the language records it as characters, and as content of the key if the language
     /// records it as a callable.
     ///
+    /// Whitespace at the ends of text that a construct parser generated, and that is
+    /// therefore not in the source, stays in the key, unless the text is whitespace alone.
+    /// Only a language without span tiling
+    /// ([`Lang::OBEYS_SPAN_TILING`](crate::core::Lang::OBEYS_SPAN_TILING)) trims it as well.
+    ///
     /// If `false`, the whitespace and comments around a key are part of it. Whitespace and
     /// comments alone between two entry separators are not an entry in either case.
     pub trim_key_whitespace: bool,
@@ -226,7 +232,7 @@ pub struct KeyValsSyntax<L: Lang> {
     /// separator immediately, and the next entry separator must follow the value
     /// immediately.
     ///
-    /// What counts as whitespace is the same as for
+    /// What counts as whitespace, and what is not trimmed, is the same as for
     /// [`trim_key_whitespace`](KeyValsSyntax::trim_key_whitespace).
     pub trim_value_whitespace: bool,
     /// The groups that can protect a value, as the braces do in `title={a, b}`. See
@@ -268,6 +274,11 @@ pub enum KeyValsValueGroup<L: Lang> {
     /// The default value parser adds the pairs that the parsing state of the value does
     /// not already recognize, as temporary group rules. A protected value then works under
     /// a parsing state that reads the delimiters as characters, too.
+    ///
+    /// There is one limit under such a parsing state. In the argument of a callable, as in
+    /// `title=\textbf{…}`, these delimiters protect a separator, but not the closing
+    /// delimiter that the list itself brings ([`any_of`](KeyValsArgumentParser::any_of)):
+    /// the `]` in `[title=\textbf{a]b}]` ends the list.
     ///
     /// The rules may not be empty if the list has a key-value separator. The list parser
     /// reports a violation as an implementation error when it runs.
@@ -739,7 +750,7 @@ where
 
         let content = match &self.plain_form {
             Some(plain_form) if is_plain => {
-                let parent = plain_form.content_parent(cx, group);
+                let parent = plain_content_parent(cx, group, plain_form.unwrap_lone_group);
                 ContentNodes::InChildrenOf(parent, 0..staged_child_count(cx, parent))
             }
             _ => {
@@ -1030,22 +1041,6 @@ impl<L: Lang> Clone for NestedSpecSearch<L> {
     }
 }
 
-impl<L: Lang> PlainForm<L> {
-    /// The group whose children are the content of a plain value: `group`, or its lone
-    /// child group of the class to look through (the rule of `OptionalGroupArgumentParser`).
-    fn content_parent(&self, cx: &ParseContext<'_, '_, L>, group: BuildId) -> BuildId {
-        let staged = cx.staged_nodes();
-        let children = staged.get(group).map(|view| view.children()).unwrap_or(&[]);
-        let (Some(protective), [only]) = (self.unwrap_lone_group, children) else {
-            return group;
-        };
-        match staged.get(*only).map(|inner| inner.kind()) {
-            Some(NodeKind::Group(data)) if data.group_type == Some(protective) => *only,
-            _ => group,
-        }
-    }
-}
-
 // --- the list ---------------------------------------------------------------------------
 
 /// Parses the interior of a key-value list whose opening delimiter is consumed, and stages
@@ -1105,7 +1100,8 @@ enum StretchEnd<L: Lang> {
 #[derive(Clone, Copy)]
 enum Separator {
     Entry,
-    KeyValue,
+    /// With its character, which a list need not have.
+    KeyValue(char),
 }
 
 impl<L: LangHasGroups> ConstructParser<L> for KeyValsListParser<'_, L>
@@ -1214,9 +1210,9 @@ where
                     nodes.push(stage_separator(cx, self.list.syntax.entry_separator, span)?);
                     cx.tokens.move_to_position(&after);
                 }
-                StretchEnd::Separator { separator: Separator::KeyValue, span, after } => {
+                StretchEnd::Separator { separator: Separator::KeyValue(c), span, after } => {
                     found_end = self.parse_entry_with_value(
-                        cx, &mut nodes, stretch.nodes, &begin, span, &after,
+                        cx, &mut nodes, stretch.nodes, &begin, (c, span), &after,
                     )?;
                 }
                 StretchEnd::List(end) => {
@@ -1243,7 +1239,7 @@ where
                     found.set(Some(Separator::Entry));
                 }
                 TokenKind::Char(c) if Some(c) == key_value_separator => {
-                    found.set(Some(Separator::KeyValue));
+                    found.set(Some(Separator::KeyValue(c)));
                 }
                 _ => {
                     let separators = [Some(entry_separator), key_value_separator];
@@ -1267,8 +1263,9 @@ where
         })
     }
 
-    /// How a content run at the top level of the list ended. `found` is the separator that
-    /// the run's stop condition matched, and `state` the state the run ended under.
+    /// How a content run at the top level of the list ended, from the outcome of
+    /// [`run_nodes`]. `found` is the separator that the run's stop condition matched, and
+    /// `state` the state the run ended under.
     fn stretch_end(
         &self,
         cx: &ParseContext<'_, '_, L>,
@@ -1293,7 +1290,7 @@ where
                 })
             }
             StopCause::EndOfInput => StretchEnd::List(ListEnd::EndOfInput),
-            StopCause::NodeCondition => return Err(invalid_stop_cause(cx, "NodeCondition")),
+            StopCause::NodeCondition => unreachable!("`run_nodes` refuses a node condition"),
         })
     }
 
@@ -1322,16 +1319,17 @@ where
     }
 
     /// Stages the entry of a key that a key-value separator follows, and appends it to the
-    /// list's `nodes` with the noise around it. The separator is the unconsumed token at
-    /// `separator_span`. Leaves the reader at the start of the token that follows the
-    /// entry, and returns what the recovery after misplaced content found this token to be.
+    /// list's `nodes` with the noise around it. `separator` is the character and the span of
+    /// the key-value separator, which is not consumed yet. Leaves the reader at the start of
+    /// the token that follows the entry, and returns what the recovery after misplaced
+    /// content found this token to be.
     fn parse_entry_with_value(
         &mut self,
         cx: &mut ParseContext<'_, '_, L>,
         nodes: &mut Vec<BuildId>,
         stretch: Vec<BuildId>,
         begin: &StreamPosition<L>,
-        separator_span: SourceSpan<L::SourceOrigin>,
+        (separator, separator_span): (char, SourceSpan<L::SourceOrigin>),
         after_separator: &StreamPosition<L>,
     ) -> ConstructParserResult<L, Option<StretchEnd<L>>> {
         let run = self.split_key(cx, stretch)?;
@@ -1342,9 +1340,7 @@ where
         let key = self.stage_key(cx, run.core, &begin, &key_end)?;
         let mut entry = vec![key.group];
         entry.extend(run.trailing);
-        if let Some(separator) = self.list.syntax.key_value_separator {
-            entry.push(stage_separator(cx, separator, separator_span)?);
-        }
+        entry.push(stage_separator(cx, separator, separator_span)?);
         cx.tokens.move_to_position(after_separator);
 
         entry.push(self.parse_value(cx, &key)?);
@@ -1498,7 +1494,6 @@ where
     /// `Ok(Ok(()))` if a separator, the end of the list or the end of the input follows; the
     /// reader then stands at the start of that token. `Ok(Err(span))` if something else
     /// follows, at `span`; the reader then stands before it, its pre-space included.
-    #[allow(clippy::type_complexity)]
     fn scan_after_value(
         &self,
         cx: &mut ParseContext<'_, '_, L>,
@@ -1640,7 +1635,9 @@ where
     /// A pair that the state already reads is left alone rather than shadowed by a temporary
     /// rule: only a descent into a group of the state's *own* rules ends the scope of the
     /// temporary rules in force, and with it the closing delimiter of the list
-    /// (`title=\textbf{a]b}`).
+    /// (`title=\textbf{a]b}`). An argument of a callable therefore protects that delimiter
+    /// only where the state declares the pair: with a pair that is added here, the argument
+    /// opens under all the temporary rules in force.
     fn value_state(
         &self,
         cx: &mut ParseContext<'_, '_, L>,
@@ -1659,19 +1656,22 @@ where
         // Setting the temporary rules replaces the list, so the ones in force are repeated.
         // Under a state that reads no delimiter at all, none is in force: groups are turned
         // on for the parser's own pairs alone.
-        let overrides = if cx.state.rules().groups_enabled() {
+        let delta = if cx.state.rules().groups_enabled() {
             let mut temporary = cx.state.rules().temporary_group_rules().to_vec();
             temporary.extend(missing);
-            GroupOverrides { temporary: Some(temporary), ..GroupOverrides::default() }
+            temporary_rules_delta(temporary)
         } else {
-            GroupOverrides {
-                enabled: Some(true),
-                rules: Some(Vec::new()),
-                temporary: Some(missing),
-                ..GroupOverrides::default()
-            }
+            ParsingStateDelta::new().rules(TokenRulesOverrides {
+                groups: GroupOverrides {
+                    enabled: Some(true),
+                    rules: Some(Vec::new()),
+                    temporary: Some(missing),
+                    ..GroupOverrides::default()
+                },
+                ..TokenRulesOverrides::default()
+            })
         };
-        cx.derive_state(&temporary_rules_delta(overrides))
+        cx.derive_state(&delta)
     }
 
     /// A value that is one group, opened by the unconsumed token `open`.
@@ -1780,12 +1780,8 @@ where
         );
         let temporaries = state.rules().temporary_group_rules();
         let is_temporary = temporaries.iter().any(|temporary| Arc::ptr_eq(temporary, rule));
-        (is_own && is_temporary && temporaries.len() > 1).then(|| {
-            temporary_rules_delta(GroupOverrides {
-                temporary: Some(vec![Arc::clone(rule)]),
-                ..GroupOverrides::default()
-            })
-        })
+        (is_own && is_temporary && temporaries.len() > 1)
+            .then(|| temporary_rules_delta(vec![Arc::clone(rule)]))
     }
 }
 
@@ -1817,9 +1813,30 @@ fn reads_group_rule<L: Lang>(state: &ParsingState<L>, rule: &GroupRule<L>) -> bo
         .is_some_and(|open| **open == *rule)
 }
 
-fn temporary_rules_delta<L: LangHasGroups>(groups: GroupOverrides<L>) -> ParsingStateDelta<L> {
-    ParsingStateDelta::new()
-        .rules(TokenRulesOverrides { groups, ..TokenRulesOverrides::default() })
+/// The delta that replaces the temporary group rules in force with `rules`.
+fn temporary_rules_delta<L: LangHasGroups>(rules: Vec<Arc<GroupRule<L>>>) -> ParsingStateDelta<L> {
+    ParsingStateDelta::new().rules(TokenRulesOverrides {
+        groups: GroupOverrides { temporary: Some(rules), ..GroupOverrides::default() },
+        ..TokenRulesOverrides::default()
+    })
+}
+
+/// The group whose children are the content of a plain value that is the staged `group`: its
+/// lone child group of class `unwrap_lone_group`, or `group` itself. This is the rule of
+/// `OptionalGroupArgumentParser`. Answers `group` for an unknown id, as
+/// [`staged_child_count`] answers zero.
+fn plain_content_parent<L: Lang>(
+    cx: &ParseContext<'_, '_, L>,
+    group: BuildId,
+    unwrap_lone_group: Option<L::GroupTypeId>,
+) -> BuildId {
+    let staged = cx.staged_nodes();
+    let children = staged.get(group).map(|view| view.children()).unwrap_or(&[]);
+    let (Some(protective), [only]) = (unwrap_lone_group, children) else { return group };
+    match staged.get(*only).map(|inner| inner.kind()) {
+        Some(NodeKind::Group(data)) if data.group_type == Some(protective) => *only,
+        _ => group,
+    }
 }
 
 // --- specials that hide a separator ---------------------------------------------------------
@@ -2015,12 +2032,17 @@ fn is_noise<L: Lang>(cx: &ParseContext<'_, '_, L>, id: BuildId) -> bool {
     cx.staged_nodes().get(id).is_some_and(|view| is_noise_kind(view.kind(), view.span()))
 }
 
+/// The rule of [`is_noise`], for a kind that may not be staged yet. A driver hook can answer
+/// a span that does not fit the source. Such characters count as noise, so that the caller
+/// stages them and the tree builder reports the span ([§dd-dr:panic-policy]).
 fn is_noise_kind<L: Lang>(kind: &NodeKind<L>, span: &SourceSpan<L::SourceOrigin>) -> bool {
+    let is_whitespace = |text: &str| text.chars().all(char::is_whitespace);
     match kind {
         NodeKind::Comment { .. } => true,
-        NodeKind::Chars { content } => {
-            content.resolve(span.source()).chars().all(char::is_whitespace)
+        NodeKind::Chars { content: TextContent::Spanned(content) } => {
+            content.get(span.source().content()).is_none_or(is_whitespace)
         }
+        NodeKind::Chars { content: TextContent::Owned(text) } => is_whitespace(text),
         _ => false,
     }
 }

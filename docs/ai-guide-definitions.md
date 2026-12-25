@@ -105,7 +105,102 @@ no code selects are reached — e.g.
 [`TerminatedArgumentParser`](crate::core::constructs::TerminatedArgumentParser)
 for content up to a fixed terminator (`\phf … \endphf`, code spans, raw
 strings; raw vs parsed is the argument spec's state delta, e.g.
-`TokenRulesOverrides::disable_all()`).
+`TokenRulesOverrides::disable_all()`), and
+[`KeyValsArgumentParser`](crate::core::constructs::KeyValsArgumentParser)
+for `[key=value, key]` (next section).
+
+## Key-value arguments
+
+[`KeyValsArgumentParser`](crate::core::constructs::KeyValsArgumentParser)
+reads `key=value, key, …` during the parse; entries, keys, and values become
+nodes of the tree, and each key can have a value parser of its own. No
+argument code selects it. Read the result with
+[`extract::keyvals_argument`](crate::extract::keyvals_argument)
+([AI guide: node trees](crate::guide::ai_guide_trees#key-value-lists)).
+
+```rust
+use std::sync::Arc;
+use techy::core::constructs::{KeyValsArgumentParser, KeyValsSyntax, KeyValsValueGroup};
+use techy::core::specs::{ArgumentSpec, Package};
+use techy::core::token::GroupRule;
+use techy::core::{Language, ParsingState, ParsingStateDelta};
+use techy::error::Recovery;
+use techy::extract::{self, KeyValsArgument};
+use techy::latexlike::{
+    argument_specs, standalone_arguments_form, CallableType, GroupType, Latexlike,
+    LatexlikeDriver, MacroSpec, Mode,
+};
+
+let pair = |open: &str, close: &str| {
+    Arc::new(GroupRule { group_type: GroupType::Content, open: open.into(), close: close.into() })
+};
+let list = KeyValsArgumentParser::any_of(            // `[…]`; `::new(class, syntax)` for `{…}`
+    [pair("[", "]")],
+    KeyValsSyntax::new(KeyValsValueGroup::Rules(vec![pair("{", "}")])), // `,` `=`, trimming on
+)
+.optional()                                          // default: mandatory
+.with_standalone_arguments_form(standalone_arguments_form()); // required if values can occur
+
+// A value parser of its own (`BracedOnly`, not `m`), and the default one in math mode:
+let title = argument_specs(["BracedOnly"]).unwrap().remove(0);
+let formula = ArgumentSpec::new(list.value_parser(), "formula")
+    .with_state_delta(ParsingStateDelta::new().mode(Mode::Math));
+let list = list.with_key("title", title).with_key("formula", Arc::new(formula));
+
+let mut package: Package<Latexlike> = Package::new("mydefs");
+package.insert(
+    CallableType::Macro,
+    "plot",
+    MacroSpec::new(vec![Arc::new(ArgumentSpec::new(list, "options"))]),
+);
+let language: Language<Latexlike> = Language::new(
+    LatexlikeDriver::new(Recovery::Strict),
+    ParsingState::lang_initial_with_packages([package]).expect("seed state"),
+);
+let result = language.parse(r"\plot[title={A, B}, formula=x+y, width = 5cm, draft]").unwrap();
+let plot = result.tree.root().child(0).unwrap();
+let Some(KeyValsArgument::List(options)) = extract::keyvals_argument(plot, 0).unwrap() else {
+    panic!("this argument is a list")
+};
+let content = |key: &str| options.get(key).unwrap().value().unwrap().content().unwrap();
+assert_eq!(content("title").source_text(), Some("A, B"));
+assert_eq!(content("formula").first().unwrap().parsing_state().mode(), Mode::Math);
+assert_eq!(content("width").source_text(), Some("5cm"));
+assert!(options.get("draft").unwrap().value().is_none()); // bare key
+```
+
+| Setting | Effect |
+|---|---|
+| [`KeyValsSyntax`](crate::core::constructs::KeyValsSyntax) | fixed at construction: `entry_separator`, `key_value_separator` (`None` = keys only, as in `\cite{a,b}`), `trim_key_whitespace`, `trim_value_whitespace`, `value_group` |
+| [`KeyValsValueGroup::Class`](crate::core::constructs::KeyValsValueGroup::Class) / [`Rules`](crate::core::constructs::KeyValsValueGroup::Rules) | delimiters that protect a value (`title={a, b}`): `Class` = group rules that the state itself declares, so no protection where the state reads braces as characters; `Rules` = the list's own pairs, working under every state |
+| [`with_key`](crate::core::constructs::KeyValsArgumentParser::with_key) / [`with_unknown_key_value`](crate::core::constructs::KeyValsArgumentParser::with_unknown_key_value) | `Arc<ArgumentSpec>` for the value of one key / of every other key (default: the default value parser). Any argument parser works, another `KeyValsArgumentParser` included |
+| [`value_parser`](crate::core::constructs::KeyValsArgumentParser::value_parser) | the list's default value parser, to combine with a state delta |
+| [`with_plain_form(unwrap)`](crate::core::constructs::KeyValsArgumentParser::with_plain_form) | an argument with **no top-level separator** is a plain value: `[My tag]`. `[Hello, world]` stays a list of two keys; with `Some(GroupType::Content)`, `[{Hello, world}]` is the plain value `Hello, world`. Without the setting, `[My tag]` is a list with one key |
+| [`with_keys_as_plain_characters`](crate::core::constructs::KeyValsArgumentParser::with_keys_as_plain_characters) | a group, callable, or comment inside a key is [`KeyNotPlainCharacters`](crate::core::constructs::KeyNotPlainCharacters) |
+
+Rules and pitfalls:
+
+- Next to other arguments (`\plot[…]{…}`), append the specs of the codes:
+  `arguments.extend(argument_specs(["m"]).unwrap())`, then
+  `MacroSpec::new(arguments)`.
+- **A value parser must not have a single-expression fallback.** It does not
+  know the separators: under the code `m`, `[title=, draft]` makes the comma
+  the value of `title`, and the error, if any, is reported at `draft`. Use
+  `BracedOnly` or
+  [`with_expression_fallback(false)`](crate::core::constructs::GroupArgumentParser::with_expression_fallback).
+- **Unknown keys, repeated keys, and missing values are not reported.** Check
+  them when reading the list.
+- After a value, only whitespace and comments may precede the next entry
+  separator; `[title={a} b]` is
+  [`UnexpectedContentAfterValue`](crate::core::constructs::UnexpectedContentAfterValue).
+- Separators inside a group or a callable's argument are content. A separator
+  that begins specials (`,,`) separates nothing: warning
+  [`SeparatorReadAsSpecials`](crate::core::constructs::SeparatorReadAsSpecials).
+- Stray separators make no entries: `[a, , b,]` has two.
+- State changes made in one entry (a definition, say) do not reach the next.
+- Misconfiguration (a key given twice, equal or whitespace separators, an empty
+  rule list, no standalone-arguments form) is an implementation error when the
+  parser *runs*, in tolerant parses too.
 
 ## Spec types
 
@@ -212,7 +307,7 @@ All documented on the API items; all silent:
 | Trap | Fact | Defense |
 |---|---|---|
 | Escape character in a registered name | Command tokens carry the name *without* the escape character; registering `"\\emph"` instead of `"emph"` can never match — the definition is silently unreachable | The unresolved-command diagnostic suggests escape-prefixed near-misses; `check_provider_commands_shadowed_by_escape`, run once on the built providers (no parse runs it), warns when *all* of a provider's commands are escape-shadowed. See [`Package::insert`](crate::core::specs::Package::insert) |
-| `m` single-expression fallback | A missing `{…}` group is not diagnosed; the argument silently swallows whatever sibling expression follows | Use the word code `BracedOnly` where arguments are machine-written or config-like |
+| `m` single-expression fallback | A missing `{…}` group is not diagnosed; the argument silently swallows whatever sibling expression follows | Use the word code `BracedOnly` where arguments are machine-written or config-like, and always for a value in a [key-value list](#key-value-arguments) |
 | No spec-type/callable-type cross-check | [`insert`](crate::core::specs::Package::insert) accepts a macro-shaped spec under the environment type — deliberately legitimate (its arguments parse after `\begin{name}`, body takes default handling), so no error flags a *mistaken* pairing | Use the one-liners ([`define_macro`](crate::core::specs::Package::define_macro) / [`define_environment`](crate::core::specs::Package::define_environment)); they make the pairing structural |
 
 ## `\input`-like inclusion

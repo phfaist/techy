@@ -329,7 +329,7 @@ Arguments are parsers too — a separate, *stored* contract:
 spec ([`ArgumentSpec`](crate::core::specs::ArgumentSpec)) is essentially a
 parser handle plus an optional name and an optional per-argument state
 delta; the shipped implementations (mandatory group, optional group,
-literal marker, expression, delimited verbatim, and more) live in
+literal marker, expression, delimited verbatim, key-value list, and more) live in
 [`core::constructs`](crate::core::constructs), and the latexlike code
 factory ([`argument_specs`](crate::latexlike::argument_specs)) resolves the
 `"m"`/`"o"`/… shorthands into configured instances of them.
@@ -357,7 +357,18 @@ block:
 runs the spec's argument list exactly as the standard parser does —
 per-argument states, traceback frames, the collected child list and
 argument records — leaving the rest of the invocation (a body, a
-terminator) to your code.
+terminator) to your code. It also announces your spec as the owner of the
+arguments. A takeover parser that calls `parse_argument` itself does this with
+[`cx.with_arguments_owner(spec, …)`](crate::core::constructs::ParseContext::with_arguments_owner);
+see [Arguments on their own](crate::guide::custom_lang#arguments-on-their-own).
+
+An argument parser can call other argument parsers for parts of its argument, each
+with an argument spec of its own.
+[`KeyValsArgumentParser`](crate::core::constructs::KeyValsArgumentParser) does this
+for the value of each key, and records every such part as arguments on their own, on
+a callable node without a name. The same section describes this node, and
+[Serializing parses](crate::guide::serialize#arguments-on-their-own) says what such a
+parser implements to be serializable.
 
 ## Raising conditions
 

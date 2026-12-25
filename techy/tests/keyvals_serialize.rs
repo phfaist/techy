@@ -425,16 +425,9 @@ fn the_specs_are_those_of_the_parsers_table() {
     let found = value_specs(back.tree.root());
     let expected = [&s, &b, &d, &w, &u, &b, &d];
     assert_eq!(found.len(), expected.len());
-    // `descendants` may visit in another order: compare as multisets of pointers.
-    let sorted = |v: Vec<*const ArgumentSpec<Latexlike>>| {
-        let mut v = v;
-        v.sort();
-        v
-    };
-    assert_eq!(
-        sorted(found.iter().map(Arc::as_ptr).collect()),
-        sorted(expected.iter().map(|e| Arc::as_ptr(e)).collect())
-    );
+    for (i, (found, expected)) in found.iter().zip(expected).enumerate() {
+        assert!(Arc::ptr_eq(found, expected), "the value spec at place {i}");
+    }
     for e in standalone_entries(&text) {
         assert_eq!(e["data"]["arguments"].as_array().unwrap().len(), 1, "{e}");
     }
@@ -667,7 +660,7 @@ fn push(language: &Lang, text: &str) -> Result<SerdeSession<Latexlike>, Deserial
 
 /// Entries that own one another, the owner always later in the table.
 #[test]
-fn a_long_chain_of_later_owners_is_refused_or_read() {
+fn reading_a_long_chain_of_later_owners_is_refused() {
     let n = 50_000;
     let id = specs_id();
     let entries = (1..=n)
@@ -678,9 +671,9 @@ fn a_long_chain_of_later_owners_is_refused_or_read() {
         })
         .collect();
     let (language, text) = with_entries(entries);
-    if let Err(error) = push(&language, &text) {
-        assert!(error.to_string().len() < 100_000);
-    }
+    let Err(error) = push(&language, &text) else { panic!("the chain should be refused") };
+    assert!(format!("{error:?}").contains("DescentLimitExceeded"));
+    assert!(error.to_string().len() < 100_000);
 }
 
 /// An owner that is itself a standalone-arguments spec answers for its own argument specs.

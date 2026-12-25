@@ -42,7 +42,8 @@ it explains what the library is for and where each part of this guide fits.
   (extraction, transformation, recomposition, visiting).
 - [Defining macros, environments, and specials](crate::guide::specs) — how to
   define commands and their behavior for latexlike languages: packages,
-  convenience constructors, and the spec types.
+  convenience constructors, the spec types, and arguments, key-value lists
+  included.
 - [Running the parser](crate::guide::parsing) — running a parse: strict versus
   tolerant error recovery, the parser settings, the initial parsing state, and
   working with diagnostics.

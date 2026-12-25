@@ -166,6 +166,62 @@ creation, by the party with the knowledge; there is no
 | per parsed slot | the invocation composition minting the slot record (the preset claims this for its body marker behind [`NodeRef::body`](crate::core::node::NodeRef::body)) |
 | invocation spelling ([`InvocationSyntax`](crate::core::Lang::InvocationSyntax)) | the invocation parser staging the node; standard sites use the opt-in [`FromInvocation`](crate::core::constructs::FromInvocation) contract |
 
+## Arguments on their own
+
+Syntax shaped like an argument but with no command in front of it (the value of
+a key in a
+[key-value list](crate::guide::ai_guide_definitions#key-value-arguments)) is
+recorded on a `Callable` node with an **empty name**, whose children are the
+argument nodes and whose spec is a
+[`StandaloneArgumentsSpec`](crate::core::specs::StandaloneArgumentsSpec),
+created by the parser that stages the node.
+
+- **The language supplies the form**:
+  [`StandaloneArgumentsForm { callable_type, invocation_syntax }`](crate::core::constructs::StandaloneArgumentsForm),
+  passed to
+  [`with_standalone_arguments_form`](crate::core::constructs::KeyValsArgumentParser::with_standalone_arguments_form).
+  Latexlike family:
+  [`latexlike::standalone_arguments_form()`](crate::latexlike::standalone_arguments_form)
+  (the specials form). Another language: choose an invocation syntax that your
+  recomposer writes as nothing.
+- **Hooks see these nodes**:
+  [`make_node_ext`](crate::core::Lang::make_node_ext) must accept a callable
+  with an empty name.
+- **Recognize by spec type**, never by name or callable type (in a latexlike
+  tree, `name()` and `specials_name()` answer `Some("")`):
+
+```rust
+use std::any::Any;
+use techy::core::node::NodeRef;
+use techy::core::specs::StandaloneArgumentsSpec;
+use techy::core::Lang;
+
+fn is_standalone_arguments<L: Lang, A>(node: NodeRef<'_, L, A>) -> bool {
+    node.spec().is_some_and(|spec| {
+        let spec: &dyn Any = &**spec; // the spec itself, not the `Arc`
+        spec.is::<StandaloneArgumentsSpec<L>>()
+    })
+}
+# let _ = is_standalone_arguments::<techy::latexlike::Latexlike, ()>;
+```
+
+- **The arguments owner** is the spec of the callable whose arguments are being
+  parsed; [serialization](crate::guide::ai_guide_serialize#arguments-on-their-own)
+  finds the argument specs again through it.
+  [`parse_declared_arguments`](crate::core::constructs::parse_declared_arguments)
+  and the standard invocation parser announce it. **An invocation parser that
+  calls `parse_argument` itself must announce it**:
+  `cx.with_arguments_owner(invocation.spec, |cx| argument.parser.parse_argument(cx, argument))`
+  ([`with_arguments_owner`](crate::core::constructs::ParseContext::with_arguments_owner)).
+  Omitting this fails silently: the parse succeeds, but the recorded owner is
+  that of the enclosing argument, or none, and writing the tree usually fails.
+- **An argument parser that stages such a node** takes the owner from
+  [`cx.arguments_owner()`](crate::core::constructs::ParseContext::arguments_owner),
+  passes it to
+  [`StandaloneArgumentsSpec::new(owner, argument_specs)`](crate::core::specs::StandaloneArgumentsSpec::new),
+  and stages with `cx.stage_node` (there is no trigger token, so
+  `stage_invocation` does not apply).
+
 ## State transitions: `finalize_transition`
 
 [`finalize_transition`](crate::core::Lang::finalize_transition) is the
@@ -230,7 +286,9 @@ enter math mode this way); and construct provision (the
 [`make_group_parser`](crate::core::ParseDriver::make_group_parser) /
 [`make_invocation_parser`](crate::core::ParseDriver::make_invocation_parser)
 factories, routed through by every descent site — one override applies to
-the whole parse).
+the whole parse; exception: a construct parser that reads a group of its own,
+such as `KeyValsArgumentParser` for the group of the list, does not pass it
+through `make_group_parser`; the groups inside go through it as usual).
 
 **Command resolution** is the hook a command-bearing language cannot leave
 defaulted (the core cannot know which callable type commands resolve
@@ -316,7 +374,9 @@ means nothing was consumed**. The parser owns its region's leading noise
 diagnosed at this detection site. A parser requiring syntax overrides
 [`can_match_empty`](crate::core::constructs::ArgumentParser::can_match_empty)
 to `false`. Takeovers that keep declared-argument parsing call
-[`parse_declared_arguments`](crate::core::constructs::parse_declared_arguments).
+[`parse_declared_arguments`](crate::core::constructs::parse_declared_arguments);
+one that calls `parse_argument` itself announces the
+[arguments owner](#arguments-on-their-own).
 
 **Conditions**: a condition is a data struct implementing
 [`DiagnosticInfo`](crate::error::DiagnosticInfo) (derive available: declare

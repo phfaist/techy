@@ -21,13 +21,13 @@ use crate::node::{BuildId, ContentNodes, NodeKind, NodeRef};
 use crate::recompose::TreeRecomposer;
 use crate::scopes::{Package, ScopeOp};
 use crate::serialize::SerializableObject;
-use crate::source::{Source, SourceSpan, TextContent};
+use crate::source::{Source, SourceSpan, Span, TextContent};
 use crate::spec::{
     ArgumentParser, ArgumentSpec, CallableSpec, ParsedArgumentNodes, StandaloneArgumentsSpec,
 };
 use crate::state::{
-    GroupOverrides, Lang, ParsingState, ParsingStateDelta, SpecialsOverrides,
-    TokenRulesOverrides,
+    GroupOverrides, Lang, ParagraphOverrides, ParsingState, ParsingStateDelta,
+    SpecialsOverrides, TokenRulesOverrides, WhitespaceOverrides,
 };
 use crate::token::{GroupRule, StdTokenReader, TokenEdge};
 
@@ -307,18 +307,13 @@ fn without_the_plain_form_every_argument_is_a_list() {
     }
 }
 
-#[test]
-fn a_plain_value_is_exactly_what_the_optional_group_parser_reads() {
-    let kv = |unwrap: bool| {
-        spec(list().optional().with_plain_form(unwrap.then_some(GroupType::Content)))
-    };
-    let optional = |unwrap: bool| {
-        let parser = OptionalGroupArgumentParser::new(pair("[", "]"));
-        spec(match unwrap {
-            true => parser.with_unwrap_lone_group(GroupType::Content),
-            false => parser,
-        })
-    };
+/// Holds the plain form of `kv` to the parser that it promises to read like: for each input,
+/// the same tree and the same diagnostics. Returns how many inputs have diagnostics.
+fn check_plain_form(
+    kv: impl Fn() -> Arc<ArgumentSpec<Latexlike>>,
+    reference: impl Fn() -> Arc<ArgumentSpec<Latexlike>>,
+    inputs: &[&str],
+) -> usize {
     // The `,,` specials: a plain value records no warning about them.
     let run = |argument, input: &str, recovery| {
         let mut package = package(argument);
@@ -344,7 +339,59 @@ fn a_plain_value_is_exactly_what_the_optional_group_parser_reads() {
             .collect::<Vec<_>>()
     };
     let mut with_diagnostics = 0;
-    for input in [
+    for &input in inputs {
+        let actual = run(kv(), input, Recovery::Tolerant).unwrap();
+        let expected = run(reference(), input, Recovery::Tolerant).unwrap();
+        assert_eq!(diagnostics(&actual), diagnostics(&expected), "{input}");
+        with_diagnostics += usize::from(!expected.diagnostics.is_empty());
+        // Node by node: the kind with its payload, the span and the mode; for an
+        // argument, the region and the content designation.
+        let nodes = |result: &ParseResult<Latexlike>| {
+            result
+                .tree
+                .descendants()
+                .map(|node| {
+                    let arguments: Vec<_> = (0..node.arguments().map_or(0, |a| a.len()))
+                        .map(|i| {
+                            let ids = |nodes: Option<crate::node::NodeSlice<'_, _>>| {
+                                nodes.map(|nodes| {
+                                    nodes.iter().map(|n| n.id().index()).collect::<Vec<_>>()
+                                })
+                            };
+                            (ids(node.argument_nodes(i)), ids(node.argument_content_nodes(i)))
+                        })
+                        .collect();
+                    format!(
+                        "{} {:?} {:?} {:?} {arguments:?}",
+                        node.summary(),
+                        node.span().range(),
+                        node.group_delimiters(),
+                        node.parsing_state().mode(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(nodes(&actual), nodes(&expected), "{input}");
+
+        match (
+            run(kv(), input, Recovery::Strict),
+            run(reference(), input, Recovery::Strict),
+        ) {
+            (Ok(_), Ok(_)) => {}
+            (Err(actual), Err(expected)) => {
+                assert_eq!(actual.data().to_string(), expected.data().to_string());
+                assert_eq!(actual.span().range(), expected.span().range(), "{input}");
+                assert_eq!(actual.frames().len(), expected.frames().len(), "{input}");
+            }
+            _ => panic!("{input}: one of the two parsers aborts and the other does not"),
+        }
+    }
+    with_diagnostics
+}
+
+#[test]
+fn a_plain_value_is_exactly_what_the_optional_group_parser_reads() {
+    let inputs = [
         r"\kv[My tag] after",
         r"\kv [{one,two}]",
         r"\kv[{a}{b=c}]",
@@ -366,56 +413,51 @@ fn a_plain_value_is_exactly_what_the_optional_group_parser_reads() {
         r"{\kv[a b}",
         r"\kv[a \unknown \b",
         "\\kv[a\\",
-    ] {
-        for unwrap in [false, true] {
-            let actual = run(kv(unwrap), input, Recovery::Tolerant).unwrap();
-            let expected = run(optional(unwrap), input, Recovery::Tolerant).unwrap();
-            assert_eq!(diagnostics(&actual), diagnostics(&expected), "{input}");
-            with_diagnostics += usize::from(!expected.diagnostics.is_empty());
-            // Node by node: the kind with its payload, the span and the mode; for an
-            // argument, the region and the content designation.
-            let nodes = |result: &ParseResult<Latexlike>| {
-                result
-                    .tree
-                    .descendants()
-                    .map(|node| {
-                        let arguments: Vec<_> = (0..node.arguments().map_or(0, |a| a.len()))
-                            .map(|i| {
-                                let ids = |nodes: Option<crate::node::NodeSlice<'_, _>>| {
-                                    nodes.map(|nodes| {
-                                        nodes.iter().map(|n| n.id().index()).collect::<Vec<_>>()
-                                    })
-                                };
-                                (ids(node.argument_nodes(i)), ids(node.argument_content_nodes(i)))
-                            })
-                            .collect();
-                        format!(
-                            "{} {:?} {:?} {:?} {arguments:?}",
-                            node.summary(),
-                            node.span().range(),
-                            node.group_delimiters(),
-                            node.parsing_state().mode(),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(nodes(&actual), nodes(&expected), "{input}");
+    ];
+    let kv = || list().optional();
+    let optional = || OptionalGroupArgumentParser::new(pair("[", "]"));
+    let with_diagnostics = check_plain_form(
+        || spec(kv().with_plain_form(None)),
+        || spec(optional()),
+        &inputs,
+    );
+    assert_eq!(with_diagnostics, 6);
+    let with_diagnostics = check_plain_form(
+        || spec(kv().with_plain_form(Some(GroupType::Content))),
+        || spec(optional().with_unwrap_lone_group(GroupType::Content)),
+        &inputs,
+    );
+    assert_eq!(with_diagnostics, 6);
+}
 
-            match (
-                run(kv(unwrap), input, Recovery::Strict),
-                run(optional(unwrap), input, Recovery::Strict),
-            ) {
-                (Ok(_), Ok(_)) => {}
-                (Err(actual), Err(expected)) => {
-                    assert_eq!(actual.data().to_string(), expected.data().to_string());
-                    assert_eq!(actual.span().range(), expected.span().range(), "{input}");
-                    assert_eq!(actual.frames().len(), expected.frames().len(), "{input}");
-                }
-                _ => panic!("{input}: one of the two parsers aborts and the other does not"),
-            }
-        }
-    }
-    assert_eq!(with_diagnostics, 12);
+#[test]
+fn a_plain_value_of_a_group_class_is_exactly_what_the_group_parser_reads() {
+    let with_diagnostics = check_plain_form(
+        || {
+            let list = KeyVals::new(GroupType::Content, syntax())
+                .with_standalone_arguments_form(standalone_arguments_form());
+            spec(list.with_plain_form(None))
+        },
+        || spec(GroupArgumentParser::new(GroupType::Content).with_expression_fallback(false)),
+        &[
+            r"\kv{My tag} after",
+            r"\kv {{one,two}}",
+            r"\kv{}",
+            "\\kv % comment\n { x % inner\n }",
+            r"\kv{a [b] \b{d=e,f} \begin{env}g,h\end{env}}",
+            r"\kv{a,,b}",
+            "\\kv{a\n\nb}",
+            // With diagnostics: missing, unknown command, unclosed at the end of the input
+            // and at a foreign close.
+            r"\kv x",
+            r"\kv",
+            r"\kv[a]",
+            r"\kv{a \unknown b}",
+            r"\kv{a b",
+            r"\begin{env}\kv{a \end{env}",
+        ],
+    );
+    assert_eq!(with_diagnostics, 6);
 }
 
 // --- opening and absence --------------------------------------------------------------------
@@ -687,6 +729,37 @@ fn the_default_value_is_a_group_or_plain_content() {
             check(parser, input, tree);
         }
     }
+}
+
+/// A braced argument of a callable opens under all the temporary rules in force. It thus
+/// protects the closing delimiter of the list only where the state declares the braces.
+#[test]
+fn the_values_own_delimiters_in_an_argument_of_a_callable() {
+    let list = |delta: Delta| with_code(list(), delta);
+    let angle_brackets_only = || {
+        Delta::new().rules(TokenRulesOverrides {
+            groups: GroupOverrides {
+                rules: Some(vec![pair("<", ">")]),
+                ..GroupOverrides::default()
+            },
+            ..TokenRulesOverrides::default()
+        })
+    };
+    check(
+        || list(Delta::new()),
+        r"[code=\b{a]b,c},d]",
+        r"[(('code') '=' =<*b<{'a]b,c'}>>) ',' (('d'))]",
+    );
+    check(
+        || list(angle_brackets_only()),
+        r"[code=\b{a,b},c]",
+        r"[(('code') '=' =<*b<{'a,b'}>>) ',' (('c'))]",
+    );
+    let input = r"\kv[code=\b{a]b},c]";
+    let argument = spec(list(angle_brackets_only()));
+    let result = try_parse(&language(Recovery::Tolerant, package(argument)), input).unwrap();
+    let found: Vec<_> = result.diagnostics.iter().map(at).collect();
+    assert_eq!(found, ["]", "}"]);
 }
 
 #[test]
@@ -1356,16 +1429,21 @@ fn misconfigurations_are_implementation_errors() {
     check(bare, "[a,b]", "[(('a')) ',' (('b'))]");
 }
 
-/// What is wrong with the answer of [`FaultyDriver`]'s nodes parser.
+/// What is wrong with the answers of [`FaultyDriver`].
 #[derive(Debug, Clone, Copy)]
-enum NodesFault {
+enum DriverFault {
+    /// The nodes parser names a node condition that was not asked for.
     NodeCondition,
+    /// The nodes parser names a token condition that did not match.
     TokenCondition,
+    /// The nodes parser returns a state delta.
     Delta,
+    /// The content of a paragraph break is a span outside the source.
+    ParagraphBreakSpan,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct FaultyDriver(NodesFault);
+struct FaultyDriver(DriverFault);
 
 #[derive(Debug, Clone, Copy)]
 struct FaultyLang;
@@ -1392,9 +1470,9 @@ impl Lang for FaultyLang {
     }
 }
 
-/// The standard nodes parser, with a wrong answer.
+/// The standard nodes parser, with the wrong answers that are its own.
 struct FaultyNodesParser<'p> {
-    fault: NodesFault,
+    fault: DriverFault,
     inner: NodesParser<'p, FaultyLang>,
 }
 
@@ -1410,14 +1488,15 @@ impl ConstructParser<FaultyLang> for FaultyNodesParser<'_> {
         let (mut outcome, _) = self.inner.parse(cx)?;
         let mut delta = None;
         match self.fault {
-            NodesFault::NodeCondition => outcome.stop = StopCause::NodeCondition,
-            NodesFault::TokenCondition => {
+            DriverFault::NodeCondition => outcome.stop = StopCause::NodeCondition,
+            DriverFault::TokenCondition => {
                 outcome.stop = StopCause::TokenCondition {
                     span: cx.here(),
                     after: cx.tokens.position_here(),
                 };
             }
-            NodesFault::Delta => delta = Some(alloc::boxed::Box::new(ParsingStateDelta::new())),
+            DriverFault::Delta => delta = Some(alloc::boxed::Box::new(ParsingStateDelta::new())),
+            DriverFault::ParagraphBreakSpan => {}
         }
         Ok((outcome, delta))
     }
@@ -1440,10 +1519,21 @@ impl ParseDriver<FaultyLang> for FaultyDriver {
         let inner = NodesParser::new(stop).with_child_states(child_states);
         Ok(alloc::boxed::Box::new(FaultyNodesParser { fault: self.0, inner }))
     }
+    fn make_paragraph_break_node(
+        &self,
+        _state: &ParsingState<FaultyLang>,
+        break_span: &SourceSpan,
+    ) -> NodeKind<FaultyLang> {
+        let end = match self.0 {
+            DriverFault::ParagraphBreakSpan => break_span.end() + 1000,
+            _ => break_span.end(),
+        };
+        NodeKind::chars(TextContent::Spanned(Span::new(break_span.start(), end)))
+    }
 }
 
 #[test]
-fn wrong_answers_of_a_nodes_parser_are_implementation_errors() {
+fn wrong_answers_of_a_driver_are_implementation_errors() {
     let pair = |open: &str, close: &str| {
         Arc::new(GroupRule { group_type: 0, open: open.into(), close: close.into() })
     };
@@ -1457,25 +1547,31 @@ fn wrong_answers_of_a_nodes_parser_are_implementation_errors() {
             invocation_syntax: (),
         }),
     );
-    for (fault, kind) in [
-        (NodesFault::NodeCondition, ImplementationErrorKind::InvalidStopCause),
-        (NodesFault::TokenCondition, ImplementationErrorKind::InvalidStopCause),
-        (NodesFault::Delta, ImplementationErrorKind::UnexpectedStateDelta),
+    for (fault, input, kind) in [
+        (DriverFault::NodeCondition, "[a]", ImplementationErrorKind::InvalidStopCause),
+        (DriverFault::TokenCondition, "[a]", ImplementationErrorKind::InvalidStopCause),
+        (DriverFault::Delta, "[a]", ImplementationErrorKind::UnexpectedStateDelta),
+        // In a key, before a value and after a value.
+        (DriverFault::ParagraphBreakSpan, "[a\n\nb]", ImplementationErrorKind::NodeBuildFailed),
+        (DriverFault::ParagraphBreakSpan, "[a=\n\nb]", ImplementationErrorKind::NodeBuildFailed),
+        (DriverFault::ParagraphBreakSpan, "[a={b}\n\n]", ImplementationErrorKind::NodeBuildFailed),
     ] {
         let state = ParsingState::<FaultyLang>::lang_initial().unwrap();
         let state = state
             .derived(&ParsingStateDelta::new().rules(TokenRulesOverrides {
                 groups: GroupOverrides { enabled: Some(true), ..GroupOverrides::default() },
+                whitespace: WhitespaceOverrides { enabled: Some(true), chars: Some(" \n".into()) },
+                paragraphs: ParagraphOverrides { enabled: Some(true) },
                 ..TokenRulesOverrides::default()
             }))
             .unwrap();
-        let source: Arc<Source> = Arc::new(Source::new("[a]"));
+        let source: Arc<Source> = Arc::new(Source::new(input));
         let mut reader = StdTokenReader::new(&source);
         let mut session = ParserSession::new();
         let driver = FaultyDriver(fault);
         let mut cx = ParseContext::new(&mut reader, Arc::new(state), &mut session, &driver);
         let error = argument.parser.parse_argument(&mut cx, &argument).err().unwrap();
         let condition = error.data().downcast_ref::<ImplementationError>().unwrap();
-        assert_eq!(condition.kind, kind, "{fault:?}: {error}");
+        assert_eq!(condition.kind, kind, "{fault:?}, {input:?}: {error}");
     }
 }

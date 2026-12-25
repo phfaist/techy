@@ -304,7 +304,11 @@ invasive way of changing how parsing works:
   [`make_group_parser`](crate::core::ParseDriver::make_group_parser) /
   [`make_invocation_parser`](crate::core::ParseDriver::make_invocation_parser)
   factories are routed through by *every* descent site, so one override
-  applies uniformly to the whole parse.
+  applies uniformly to the whole parse. (A construct parser that reads a group of
+  its own as part of its syntax does not descend at this group, so no factory sees
+  it. The group of a key-value list,
+  [`KeyValsArgumentParser`](crate::core::constructs::KeyValsArgumentParser), is
+  one. The content inside is routed through the factories as usual.)
 - **The language** — implement [`Lang`](crate::core::Lang) itself: the
   vocabularies (group classes, callable types, modes), the token rules and
   specials recognition, the state extension and transition customizer, the

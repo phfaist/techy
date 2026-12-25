@@ -407,11 +407,16 @@ value:
 `nested` is always a required key, and a `null` there is a value for the parser. The
 writer takes the first match: a declared argument spec before the parsers of the
 declared arguments, a slot of the list before the parsers of its values, the keys in the
-order of their text before `"unknown"`. An index, a key or a parser that the reading side
-lacks is `DeserializeError::UnresolvedArgumentSpec`; a value of any other form is
+order of their text before `"unknown"`. An index or a key that the reading side lacks, and
+any `nested` value for a parser that identifies no argument specs, is
+`DeserializeError::UnresolvedArgumentSpec`; a value of another form than the ones above is
 `DeserializeError::Value`. A spec without an owner (`SerializeError::MissingArgumentsOwner`)
 and an argument spec that the owner does not find (`SerializeError::UnidentifiedArgumentSpec`)
-cannot be written.
+cannot be written. Every `nested` is one level of the value, so the nesting bound of an
+entry also bounds how deeply lists can stand inside one another
+(`SerialValueError::NestingTooDeep`). The writer reports the same error if its search comes
+to more than 64 lists inside one another, even if the argument spec it looks for stands less
+deep.
 
 Entries that share a value spec within one list share one spec object, so they refer to one
 entry of this table. The argument of the node itself needs no reference: it is the
@@ -421,7 +426,7 @@ Example, from the golden file `techy/tests/golden/serialize/key_value_arguments.
 `\plot` (entry 0) has one argument, a list with a value spec for the keys `mark` and
 `style`, and the value of `style` is a list with a value spec for the key `dash`. For
 `\plot[mark=*, x=1, style=[dash=*, y=2], z]`, the values of `mark`, of `x` and of `dash`
-have the specs:
+have these specs (three of the five such entries; the others belong to `style` and `y`):
 
 ```json
 {

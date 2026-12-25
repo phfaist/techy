@@ -315,7 +315,9 @@ language author actually encounters, and why each holds:
   ([`TerminatedArgumentParser`](crate::core::constructs::TerminatedArgumentParser)).
   The argument parsers that recognize per-use delimiters by adding
   temporary group rules (bracketed optional arguments, for instance) write
-  group data. All of these are built out of the group feature.
+  group data. A key-value list
+  ([`KeyValsArgumentParser`](crate::core::constructs::KeyValsArgumentParser)) is
+  a group, too. All of these are built out of the group feature.
 - **Scope mutation requires
   [`LangHasScopes`](crate::core::LangHasScopes).**
   [`ScopeStack::push`](crate::core::specs::ScopeStack::push), the delta
@@ -400,6 +402,81 @@ generic tooling. The attachment points:
   records nothing; construction from a resolved invocation is the opt-in
   [`FromInvocation`](crate::core::constructs::FromInvocation) contract that
   the standard staging sites use.
+
+## Arguments on their own
+
+Some syntax has the shape of an argument, but no command in front of it. The
+value of a key in a key-value list is the shipped case: it is read by an argument
+parser, with an [`ArgumentSpec`](crate::core::specs::ArgumentSpec) of its own.
+Such arguments are recorded on a
+[`Callable`](crate::core::node::NodeKind::Callable) node with an empty name, whose
+children are the nodes of the arguments and whose spec is a
+[`StandaloneArgumentsSpec`](crate::core::specs::StandaloneArgumentsSpec). They
+keep everything that the argument of a command has.
+
+**What the language supplies.** A callable node records a callable type and an
+invocation syntax, and both vocabularies belong to your language. The core
+therefore asks for them, as a
+[`StandaloneArgumentsForm`](crate::core::constructs::StandaloneArgumentsForm): one
+[`CallableTypeId`](crate::core::Lang::CallableTypeId) and one
+[`InvocationSyntax`](crate::core::Lang::InvocationSyntax) value. A key-value list
+that can hold values does not run without it
+([`with_standalone_arguments_form`](crate::core::constructs::KeyValsArgumentParser::with_standalone_arguments_form)).
+Choose an invocation syntax for which your language writes nothing besides the
+arguments, because nothing else stands in the source. Hooks of yours that see every
+node, [`make_node_ext`](crate::core::Lang::make_node_ext) above all, see these nodes
+too and must accept the empty name.
+
+A language of the latexlike family has nothing to choose:
+[`latexlike::standalone_arguments_form`](crate::latexlike::standalone_arguments_form)
+returns the form of the family, which is the specials form. The preset's
+[`source_recomposer`](crate::latexlike::source_recomposer) then writes the
+arguments and nothing else.
+
+**How a consumer recognizes such a node:** by the type of its spec, and never by
+its name or its callable type. In a latexlike tree,
+[`specials_name()`](crate::core::node::NodeRef::specials_name) and
+[`name()`](crate::core::node::NodeRef::name) answer `Some("")` for it, so code that
+handles specials by their name should test for this case first:
+
+```rust
+use std::any::Any;
+use techy::core::node::NodeRef;
+use techy::core::specs::StandaloneArgumentsSpec;
+use techy::core::Lang;
+
+/// Whether `node` records arguments on their own, with no invocation.
+fn is_standalone_arguments<L: Lang>(node: NodeRef<'_, L>) -> bool {
+    node.spec().is_some_and(|spec| {
+        let spec: &dyn Any = &**spec;
+        spec.is::<StandaloneArgumentsSpec<L>>()
+    })
+}
+# let _ = is_standalone_arguments::<techy::latexlike::Latexlike>;
+```
+
+**The arguments owner.** A `StandaloneArgumentsSpec` also names its
+[`owner`](crate::core::specs::StandaloneArgumentsSpec::owner): the spec of the
+callable whose arguments were being parsed. Its main use is
+[serialization](crate::guide::serialize#arguments-on-their-own), which finds the
+argument specs again through the owner. An argument parser that records arguments on
+their own learns the owner from
+[`ParseContext::arguments_owner`](crate::core::constructs::ParseContext::arguments_owner).
+It passes the answer and its argument specs to
+[`StandaloneArgumentsSpec::new`](crate::core::specs::StandaloneArgumentsSpec::new),
+and stages the callable node with
+[`ParseContext::stage_node`](crate::core::constructs::ParseContext::stage_node),
+because there is no trigger token.
+
+The standard invocation parser and
+[`parse_declared_arguments`](crate::core::constructs::parse_declared_arguments)
+announce the owner. An invocation parser of yours that calls
+[`parse_argument`](crate::core::constructs::ArgumentParser::parse_argument)
+*itself* has to do the same, by wrapping the call in
+[`cx.with_arguments_owner(spec, …)`](crate::core::constructs::ParseContext::with_arguments_owner)
+with the spec of its invocation. If it does not, the parse succeeds all the same,
+but the recorded owner is that of the enclosing argument, or there is none, and the
+tree can then usually not be serialized.
 
 ## Language state and `finalize_transition`
 

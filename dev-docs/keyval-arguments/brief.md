@@ -18,7 +18,9 @@ were read at version 0.2.0 (commit `b642968`).*
   serialization of that node. Package 1 is complete without package 2: its trees parse,
   read and re-emit, and writing them reports a typed error until package 2 lands.
 - **This folder is a work-branch document.** Remove it before the branch merges into
-  `main`, and remove the "implementation pending" notes that point to it (section 9).
+  `main`. The "implementation pending" notes that pointed to it are gone; what remains to
+  be removed are the paragraphs "Open:" in the three entries of the register, once
+  Philippe has ruled on section 13. [corrected during the build]
 
 ## 1. Purpose
 
@@ -90,7 +92,9 @@ pylatexenc has no parser of this kind, so there is no parity target.
 The parser validates its configuration where it runs and reports
 `ImplementationErrorKind::MisconfiguredParser`, as the other standard parsers do:
 duplicate keys, the two separators equal, a separator that is a whitespace character, a
-key-value separator without the standalone-arguments form.
+key-value separator without the standalone-arguments form, an empty rule list in `any_of`,
+and an empty rule list for the brace pair where values can occur. [corrected during the
+build]
 
 ### 3.2 Opening and absence
 
@@ -131,8 +135,9 @@ With the plain form off, the argument is always a list.
 The plain value is recorded exactly as `OptionalGroupArgumentParser` records it (for
 delimiters of a group class: as `GroupArgumentParser` records a group): the same group
 node, the same children, the same content designation, and the look-through of a lone
-brace group if a class is configured for it. This holds by construction, because the
-first stretch is the same read under the same states.
+brace group if a class is configured for it. The first stretch is the same read under
+the same states. The equality holds only for a driver that keeps the standard group parser
+(section 13, point 3). [corrected during the build]
 
 | Written, plain form on | Read as |
 |---|---|
@@ -153,7 +158,9 @@ In a list, each stretch is a key.
   with an empty key.
 - **Trimming.** With key trimming on, whitespace and comments at both ends of the
   stretch are not part of the key (section 4.3 says where they go). Whitespace means
-  `char::is_whitespace`. With trimming off, the key is the stretch as read.
+  `char::is_whitespace`. A paragraph break that the driver records as whitespace
+  characters is trimmed like other whitespace, around keys and values. With trimming off,
+  the key is the stretch as read. [corrected during the build]
 - **Characters only.** With that option on, a key that holds a node other than a
   `Chars` node is the error `KeyNotPlainCharacters`, reported at the first such node.
   In a tolerant parse the entry stays as it was read.
@@ -190,10 +197,12 @@ After the value (D8):
   or the end of the list must follow.
 - **Value trimming off.** The entry separator or the end of the list must follow
   directly, with no whitespace before it.
-- **Otherwise** the parser reports `UnexpectedContentAfterValue`, with the key text,
-  at the first token that should not be there. In a tolerant parse it reads on with the
-  content loop to the next top-level entry separator or the end of the list, keeps the
-  nodes in the entry, and continues.
+- **Otherwise** the parser reports `UnexpectedContentAfterValue`, with the key text (the
+  key as written, if it has no text), at the first token that should not be there. In a
+  tolerant parse it reads on with the content loop to the next top-level entry separator
+  or the end of the list and keeps the nodes in the entry. It continues from the end that
+  this run found and does not read that token again, because a state effect in the content
+  may have changed how the token reads. [corrected during the build]
 
 The list parser reports this error, the characters-only error and the unclosed list. It
 does not report an unknown key or a missing value.
@@ -205,7 +214,9 @@ settings: the entry separator, value trimming and the brace pair. A key whose va
 needs another parsing state uses it with a delta in its `ArgumentSpec`.
 
 1. **Leading noise.** With trimming on it runs the standard noise scan under its own
-   state. `code=%x` under a raw-text state shows why the state is its own.
+   state. `code=%x` under a raw-text state shows why the state is its own. The scan also
+   skips whitespace that this state reads as characters, since a raw-text state has no
+   whitespace rules; the scan after a value does the same. [corrected during the build]
 2. **Braced.** If the next token opens a group of the configured brace pair, the value
    is that group, and its content is the group's children. With trimming off, the brace
    must follow the key-value separator directly.
@@ -216,10 +227,14 @@ needs another parsing state uses it with a delta in its `ArgumentSpec`.
 4. **Never absent.** An empty value is provided, with empty content.
 
 The brace pair is either a group class of the state, or rules of the parser's own.
-Rules of its own are installed as temporary group rules for the value, in addition to
-the temporary rules already in force, as `OptionalGroupArgumentParser` does for `[…]`.
+In the class form, only group rules that the state itself declares delimit a value. The
+list's own `[…]` is a temporary rule and does not, so `key=[x]y` in a `[…]` list is plain
+content. Rules of its own are installed as temporary group rules for the value, in addition
+to the temporary rules already in force, but only where the value's state does not already
+read the same pair with the same class; otherwise the list's `]` would stay a delimiter in
+`title=\textbf{a]b}`. Inside a group of an installed rule, only that pair stays temporary.
 A braced value then works whatever the argument's state does with braces, and a brace
-pair also protects a separator inside a plain value.
+pair also protects a separator inside a plain value. [corrected during the build]
 
 | Written, trimming on | Read as |
 |---|---|
@@ -266,7 +281,7 @@ A separator is found as a character token (D5). So:
 
 | Condition (proposed name) | Id | Severity | Span | Tolerant parse |
 |---|---|---|---|---|
-| `UnexpectedContentAfterValue { key }` | `core.arguments.unexpected-content-after-value` | error | the first token after the value that is neither whitespace nor a separator | reads on to the next entry separator, keeps the nodes in the entry |
+| `UnexpectedContentAfterValue { key }` | `core.arguments.unexpected-content-after-value` | error | the first token after the value that is neither whitespace nor a separator; the whitespace itself, if it alone is the problem (value trimming off) [corrected during the build] | reads on to the next entry separator, keeps the nodes in the entry |
 | `KeyNotPlainCharacters` | `core.arguments.key-not-plain-characters` | error | the first node of the key that is not characters | the entry stays as read |
 | `SeparatorReadAsSpecials { separator, specials }` | `core.arguments.separator-read-as-specials` | warning | the specials token | nothing changes |
 | `UnclosedGroup` (existing) | `core.groups.unclosed-group` | error | as `GroupParser` | as `GroupParser` |
@@ -339,7 +354,8 @@ The rules keep every byte in exactly one child, so the tree stays span-tiled.
 | an empty or noise-only stretch | children of the list | children of the list |
 
 Trimming cuts a `Chars` node at its edge where the content loop merged whitespace with
-characters (section 6.4).
+characters. Owned text is not cut in a language that obeys span tiling: its whitespace stays
+in the key or value (section 6.4). [corrected during the build]
 
 ### 4.4 Arguments on their own
 
@@ -374,7 +390,8 @@ no specials trigger produced: a consumer recognizes such a node by its spec.
   `arguments()`. The node's parsed argument #0 is then the spec's declared argument #0.
 - It holds an **owner**: `Option<Arc<dyn CallableSpec<L>>>`, the callable spec whose
   arguments were being parsed (section 6.6). Package 2 uses it.
-- It is never resolved from a token, so its invocation-parser factory is never called.
+- No name is meant to resolve to it. If a provider holds it all the same, its invocation
+  parser reports `MisconfiguredParser` at the trigger token. [corrected during the build]
 - Within one run of the list parser, entries that share a value spec share one
   `StandaloneArgumentsSpec`.
 
@@ -396,6 +413,11 @@ pub struct KeyValsSyntax<L: Lang> {
     pub trim_key_whitespace: bool,             // true
     pub trim_value_whitespace: bool,           // true
     pub value_group: KeyValsValueGroup<L>,     // the brace pair of the default value
+}
+
+impl<L: Lang> KeyValsSyntax<L> {
+    /// The defaults above, for this brace pair. [added during the build]
+    pub fn new(value_group: KeyValsValueGroup<L>) -> KeyValsSyntax<L>;
 }
 
 pub enum KeyValsValueGroup<L: Lang> {
@@ -452,7 +474,9 @@ pub enum KeyValsArgument<'t, L: Lang, A = ()> {
 pub fn keyvals_argument<'t, L: Lang, A>(node: NodeRef<'t, L, A>, index: usize)
     -> Result<Option<KeyValsArgument<'t, L, A>>, ExtractError>;
 
-/// Reads a list group node, for instance the content of a value that is a list.
+/// Reads a node that is known to be a list group. For a value that is itself a key-value
+/// argument, use `keyvals_argument(value.node(), 0)`: this function misreads a nested list
+/// in the plain form. [corrected during the build]
 pub fn parsed_keyvals<'t, L: Lang, A>(list: NodeRef<'t, L, A>)
     -> Result<ParsedKeyVals<'t, L, A>, ExtractError>;
 
@@ -488,12 +512,18 @@ Notes on the reader:
 
 - It reads node data and the structure of section 4, never spans. It skips separator
   nodes, whitespace and comments. Any other child of the list that is not an entry is
-  `ExtractError::UnexpectedContent`.
+  `ExtractError::UnexpectedContent`. The tree does not record which characters are the
+  separators; section 13, point 4 has the rule. [corrected during the build]
+- `keyvals_argument` on a node that is not a callable, or with an index beyond the
+  arguments, returns the new variants `ExtractError::NotACallable` and
+  `ExtractError::ArgumentIndexOutOfRange`. An argument whose content is a single token is
+  `UnexpectedContent`, not a plain value. [corrected during the build]
 - It must accept a tree that a rewrite changed inside a key or inside a value: other
   nodes in the key group, merged or trimmed characters nodes.
 - The views are `Copy` wrappers over `NodeRef`. They build nothing.
-- The preset gains one small helper that returns the `StandaloneArgumentsForm` of the
-  specials form for a family language.
+- The preset gains one small helper, `latexlike::standalone_arguments_form`, that returns
+  the `StandaloneArgumentsForm` of the specials form for a family language. [corrected
+  during the build]
 
 ## 6. Implementation notes for work package 1
 
@@ -566,9 +596,10 @@ Points to get right:
 - **Frames.** Use the same `group` frame as `GroupParser`, so the diagnostics of a
   plain value carry the same traceback as under `OptionalGroupArgumentParser`. Parse a
   value under `FrameTitle::Quoted { label: "value of key", name: <the key's span> }`.
-- **Descent guard.** Every level of a nested list passes through `parse_nodes`, which
-  goes through `parse_construct`. The guard therefore counts nested lists. Keep it so:
-  do not read a stretch by a private token loop.
+- **Descent guard.** The content loop does not count nested lists: a value is read between
+  two content runs, not inside one. The list therefore runs as a private construct through
+  `ParseContext::parse_construct`, as a group does, and the guard counts that level.
+  [corrected during the build]
 - **`can_match_empty`** is `true` for an optional parser and `false` for a mandatory
   one. The default value parser answers `true`.
 
@@ -584,8 +615,11 @@ one private helper that cuts a staged `Chars` node in two at a byte offset:
   argument.
 - For span-backed content it records the two exact sub-spans. This is the case of every
   language that obeys span tiling.
-- For owned content it records the two owned pieces, each with the whole span of the
-  original node. This is the rule of `extract` for a piece cut out of owned content.
+- Owned content is not cut where the language obeys span tiling: two siblings with one
+  span would break the tiling law. The generated whitespace stays in the key or value
+  (ruled by Philippe). In a language without span tiling, the helper records the two owned
+  pieces, each with the whole span of the original node, as `extract` does for a piece cut
+  out of owned content. [corrected during the build]
 
 The edge noise of a stretch is then: its leading and trailing nodes that are comments or
 whitespace-only `Chars` nodes, and the whitespace cut off the first and the last `Chars`
@@ -648,18 +682,26 @@ learn nothing about lists.
 3. **The list parser's answers.** It compares the `Arc` with its key table and with the
    unknown-key spec, and writes the slot: the key, or "unknown". If none matches, it
    asks the parser of each of its value specs and writes the slot with that value. A
-   list as a value resolves this way, one level at a time.
+   list as a value resolves this way, one level at a time. A direct match is written bare
+   (`{"key": …}`, `"unknown"`; an index for the owner), a nested match as
+   `{"slot", "nested"}` or `{"argument", "nested"}`. The search asks each value spec once
+   and refuses more than 64 open lists with `NestingTooDeep`, because a custom parser can
+   lead a list back to itself. Its record is user data of the session, under a private
+   type. [corrected during the build]
 4. **`StandaloneArgumentsSpec` as an object of the specs table**, under a new core
    identifier (proposed `core.standalone-arguments-spec`):
    `{"owner": <index into specs>, "arguments": [<value from the owner>, …]}`. Writing
    interns the owner and asks it for each value. Reading resolves the owner entry and
    asks it for each argument spec. Register the reader in `register_core_readers`. The
    engine already supports an entry that refers to another entry of its table, and
-   reports a cycle as an error.
+   reports a cycle as an error. The spec has an iterative `Drop`, because serialized data
+   can hold a chain of owners of any length. [corrected during the build]
 5. **Errors.** A spec without an owner, and an owner that cannot identify an argument
    spec, are typed write errors. A value that the owner cannot resolve is a typed read
    error. Add the variants; do not reuse `ArgumentSpecOutOfBand`, whose message is about
-   the index rule.
+   the index rule. They are `SerializeError::MissingArgumentsOwner`,
+   `SerializeError::UnidentifiedArgumentSpec` and
+   `DeserializeError::UnresolvedArgumentSpec`. [corrected during the build]
 
 ### 7.3 The owner rule
 
@@ -707,7 +749,8 @@ Reader:
 
 - entries in order, duplicates kept, `get` answers the last;
 - key text, and `NonCharsContent` for one entry without failing the others;
-- the two forms through `keyvals_argument`; a list as a value through `parsed_keyvals`;
+- the two forms through `keyvals_argument`, also for a list as a value; a list group
+  through `parsed_keyvals`; [corrected during the build]
 - a tree changed by a restage inside a key and inside a value (a placeholder replaced
   by characters, merged characters nodes).
 
@@ -744,30 +787,124 @@ Serialization (package 2):
 
 ## 10. What changes for FLM
 
-To report to the FLM build. Section numbers are those of its request.
+*This is the complete report for the FLM build, refreshed after the implementation.
+[corrected during the build]*
+
+### 10.1 The request, point by point
+
+Section numbers are those of the request.
 
 | Request | Outcome |
 |---|---|
-| §3.1 one `ArgumentSpec` per key | as asked |
+| §3.1 one `ArgumentSpec` per key | as asked: `with_key`, and `with_unknown_key_value` for every other key |
 | §3.1 separators | each is one character |
 | §3.1 whitespace settings | two flags: keys, values |
 | §3.2 rules of the list | as asked; a key may hold any nodes; a new option requires characters |
 | §3.3 an entry is a callable named by its key | an entry is a group; its key is a group; its value is a standalone-arguments node. Properties 1 to 5 of §3.6 hold |
 | §3.4 plain form when no `=` stands at top level | plain form when **no separator** stands at top level: `\item[Hello, world]` is two keys and needs `\item[{Hello, world}]` |
 | §3.5 the reader | a view, as asked. The key text is not trimmed by the reader: key trimming decides what the key holds |
-| §3.6 property 6 | holds for every argument that is a plain value |
-| §3.7 a brace pair protects | as asked |
+| §3.6 property 6 | holds for every argument that is a plain value, with the limit of section 10.4 |
+| §3.7 a brace pair protects | as asked, with the two forms of section 10.4 |
 | §3.8 whitespace before the opening brace | governed by the value trimming flag |
 | §3.9 a key with a parser of its own | as asked |
-| new | FLM supplies the standalone-arguments form (the specials form), and recognizes a value node by the type of its spec |
-| new | a warning when a specials token hides a separator |
-| serialization | FLM declares nothing for keys or lists |
+
+### 10.2 What FLM sets up
+
+- **The parser.** `KeyValsArgumentParser::new(class, syntax)` for the delimiters of a group
+  class, `any_of(rules, syntax)` for delimiters of its own such as `[…]`. It is mandatory
+  unless `optional()` is set. The plain form is off unless `with_plain_form(…)` is set.
+- **The standalone-arguments form.** A list with a key-value separator needs
+  `with_standalone_arguments_form(…)`. A latexlike language passes
+  `latexlike::standalone_arguments_form()`, which is the specials form.
+- **Value specs with a state of their own.** `list.value_parser()` returns the default value
+  parser, to put into an `ArgumentSpec` with a state delta.
+- **An expression fallback must be off** in the parser of a value. The parser of a value
+  does not know the separators, so a `GroupArgumentParser` with its default fallback reads
+  the `,` of `[title=, draft]` as the value.
+- **Misconfigurations** (duplicate keys, equal or whitespace separators, no
+  standalone-arguments form, an empty rule list) are implementation errors when the parser
+  runs, and stop a tolerant parse too.
+- **An invocation parser of FLM's own** that calls argument parsers itself wraps each call in
+  `cx.with_arguments_owner(spec, …)`. `parse_declared_arguments` and the standard
+  invocation parser do it already. Without the call the tree parses and reads, but the
+  values have the owner of the enclosing argument or none, and writing them can fail: with
+  `SerializeError::MissingArgumentsOwner` where there is none, and usually with
+  `SerializeError::UnidentifiedArgumentSpec` where it is the wrong one.
+
+### 10.3 Reading the result
+
+- **The entry point is `extract::keyvals_argument(node, index)`.** It returns `None` for an
+  absent argument, `KeyValsArgument::Plain(nodes)` or `KeyValsArgument::List(list)`.
+- **A value that is itself a key-value argument** is read with
+  `keyvals_argument(value.node(), 0)`. `parsed_keyvals(group)` is only for a node that is
+  known to be a list group: it misreads a nested argument that has the plain form.
+- **Use the reader only for arguments that a `KeyValsArgumentParser` read.** It cannot tell
+  which parser ran. The `{…}` of a `GroupArgumentParser` comes back as a plain value. An
+  argument whose content is a single token is `ExtractError::UnexpectedContent`.
+- **Three kinds of entry**: a bare key (`draft`) has no value; `draft=` has a provided, empty
+  value; a value whose own parser found nothing has a value that is not provided.
+- **`get` returns the last entry** of a key. Duplicates, unknown keys and missing values are
+  not diagnosed; FLM reports them.
+- **A pass over the tree** meets nodes that FLM does not know yet: entry and key groups
+  without a class and with empty delimiters, and value nodes, which are callables of the
+  specials form with an empty name. `specials_name()` answers `Some("")` for them.
+  Recognize them by the type of their spec, `StandaloneArgumentsSpec`.
+- **A restage pass** may change the nodes inside keys and values. If it changes the
+  characters nodes between the entries, the rule of section 13, point 4 applies.
+
+### 10.4 Limits to know
+
+- **The plain form and a driver with its own group parser.** The list stages its own group.
+  If FLM's driver overrides `make_group_parser`, that parser does not run for the group of a
+  key-value argument, in either form, and the plain form then differs from what
+  `OptionalGroupArgumentParser` gives. Groups inside the list go through the driver
+  (section 13, point 3).
+- **Blank lines.** With the preset's default paragraph-break style, a blank line in a list is
+  whitespace and is trimmed. If the driver records paragraph breaks as callables
+  (`ParagraphBreakStyle::Specials`), a blank line is content of the key or value, and after a
+  braced value it is `UnexpectedContentAfterValue`. A language that wants blank lines to be
+  layout turns the paragraph rules off in the state delta of the argument (section 13,
+  point 1).
+- **Specials that begin with a separator** (`,,`) hide it. The parser records the warning
+  `SeparatorReadAsSpecials`, except right after a value, where the specials are the error
+  `UnexpectedContentAfterValue` (section 13, point 2).
+- **The brace pair of a value.** `KeyValsValueGroup::Class` counts only group rules that the
+  state declares: under a state that reads braces as characters a value has no protection,
+  and the list's own `[…]` never delimits a value. `KeyValsValueGroup::Rules` works under
+  every state, with one limit: under a state that does not read the braces itself, a braced
+  argument of a command protects a separator but not the closing delimiter of the list, so
+  `[code=\b{a]b}]` ends at the first `]`.
+- **State effects do not cross entries.** A definition made in one entry is unknown in the
+  next.
+- **Generated text is not cut.** Whitespace at the end of text that a construct generated,
+  rather than read from the source, stays in the key or value.
+- **Depth.** Every nested list counts for the descent guard.
+
+### 10.5 Serialization
+
+- FLM declares nothing for keys, lists or value nodes. A value node is written through its
+  owner, the callable spec of the argument that holds the list, and reading returns the
+  argument specs that the reading program's callable holds.
+- The owner itself must be serializable, which for the shipped spec types means a provenance
+  stamp, as for every other callable of the tree.
+- The reading program needs a list with the same keys. A key that its parser has no spec for
+  is `DeserializeError::UnresolvedArgumentSpec`.
+- A parser of FLM's own that holds argument specs and stages standalone arguments with them
+  overrides `serialize_nested_argument_spec` and `deserialize_nested_argument_spec`. It must
+  hold these specs: a spec created anew in every parse cannot be written
+  (`SerializeError::UnidentifiedArgumentSpec`).
+- A reading session needs the core readers (`register_core_readers`), which the preset's
+  `register` calls. Segments written before this feature read as before.
 
 ## 11. Points chosen by default in this brief
 
 Philippe has not decided these. Each is the choice this brief makes.
 
-1. **All names** of section 5 and of the conditions.
+1. **All names** of section 5 and of the conditions. The build added these names:
+   `KeyValsSyntax::new`, `latexlike::standalone_arguments_form`,
+   `ExtractError::NotACallable`, `ExtractError::ArgumentIndexOutOfRange`,
+   `SerializeError::MissingArgumentsOwner`, `SerializeError::UnidentifiedArgumentSpec` and
+   `DeserializeError::UnresolvedArgumentSpec`. [corrected during the build]
 2. **Telling the forms apart** by the content designation (section 4.2).
 3. **Syntax settings are fixed at construction** (`KeyValsSyntax`), because the default
    value parser is built from them. The other options are builder methods.
@@ -798,3 +935,40 @@ Philippe has not decided these. Each is the choice this brief makes.
   version number is Philippe's decision.
 - FLM's second work package starts once a release carries package 1. Package 2 can
   follow in the same release or in a later one.
+
+## 13. Open points
+
+The code holds an interim choice for each of these. Philippe has not ruled. The entries of
+the register carry the same points in the paragraphs that start with "Open:". A ruling
+replaces them, and the matching passage of section 10.
+
+1. **A paragraph break that the driver records as a callable**
+   (`ParagraphBreakStyle::Specials`).
+   - *Interim choice:* it is content of a key or value.
+   - *Alternatives:* treat it as noise at the edges of keys and values; make it an error of
+     its own.
+   - *Recommendation:* keep. Document that a language turns the paragraph rules off in the
+     argument's state delta if blank lines should be layout.
+2. **The token after a value.**
+   - *Interim choice:* the list reads it under its own state, also after a default plain
+     value that stopped at a separator under the value's state. With `,,` as specials of the
+     list and a raw-text value, `[code=a,,b]` gives `UnexpectedContentAfterValue` at `,,`. No
+     `SeparatorReadAsSpecials` warning is recorded for specials right after a value.
+   - *Alternatives:* accept the end that the default plain value found; record the warning
+     there too.
+   - *Recommendation:* accept the end that the default plain value found, and record the
+     warning after any other value.
+3. **The group of the list.**
+   - *Interim choice:* the list stages its own group. `ParseDriver::make_group_parser` does
+     not see it, and the plain form equals `OptionalGroupArgumentParser` only for a driver
+     that keeps the standard group parser.
+   - *Alternative:* a driver hook for the list's group.
+   - *Recommendation:* keep.
+4. **Separators in the reader.**
+   - *Interim choice:* the tree does not record the separators, so the reader accepts a
+     characters node among a list's children if its non-whitespace characters are one and the
+     same character throughout the list. An ordinary group such as `{a}` or `{---}` thus
+     reads as a list without entries.
+   - *Alternatives:* skip every characters node there; read the separators from the
+     argument's parser.
+   - *Recommendation:* keep.
