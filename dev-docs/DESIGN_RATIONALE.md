@@ -6412,6 +6412,90 @@ character as syntax.
 Revisit if: a language needs a marker that is itself whitespace or a paragraph break, or a
 spec needs a specials trigger to outrank a declared marker at the same position.
 
+#### Key-value arguments are parsed in one pass, by stretches [§dd-dr:keyvals-argument]
+
+Status: DECIDED (user; request of the FLM key-value build). Implementation pending on a
+work branch — `dev-docs/keyval-arguments/brief.md`; remove this sentence when it lands.
+
+`KeyValsArgumentParser` reads a delimited argument once, during the parse. Content is read
+as ordinary nodes, by *stretches* that end at the next top-level entry separator (`,`),
+key-value separator (`=`) or the list's close; a stretch is a key, and a key-value
+separator hands the position to the `ArgumentSpec` of that key. The decisive reason for
+parse time: a split after the parse (`extract::parse_keyval`) copies nodes, reruns in each
+consumer after every rewrite, and cannot give a value a parser or a state of its own.
+
+- **The plain form** (opt-in): the argument is a plain value exactly when it holds no
+  top-level separator at all, and is then recorded exactly as
+  `OptionalGroupArgumentParser` records it. One pass decides it: the first stretch ends at
+  a separator or at the close. With the option off every stretch is a key (`[x]` is the
+  key `x`).
+- **Keys are nodes** — a comma list of rich values and a template placeholder in key
+  position need them; "keys must be characters" is an option (an error, the entry kept).
+- **Separators are single characters, matched as `Char` tokens of the reading state**
+  through the content loop's token stop condition, so nested groups and invocations
+  protect for free. Where a specials token that begins with a separator stands at the
+  list's own level, the parser warns at that token — only if the list's own state may
+  claim the character (the cached trigger filter). A value's own state is its spec's
+  business.
+- **Values**: the key's parser runs right after the key-value separator, under the list's
+  state plus the spec's delta. After it only trimmable whitespace may precede the entry
+  separator; anything else is one diagnostic naming the key, and the parser reads on to
+  the next entry separator. The default value parser reads a braced group or plain content
+  up to the entry separator, and carries its own brace pair (temporary group rules), so a
+  braced value does not depend on how the argument's state reads braces.
+- **Whitespace**: two flags, keys and values, on by default. An empty or whitespace-only
+  stretch makes no entry.
+
+Rejected alternatives: *the plain form whenever no `=` occurs* (the request's rule) —
+commas read before the first `=` would have to be cut out of staged chars nodes once the
+form is known, since no speculative parse exists (diagnostics cannot be rolled back);
+*keys as text only* — see the keys bullet; *a token rule that demotes the separator
+characters* — a new token-rule block for a conflict no shipped language has; *separators
+declared as specials in a scoped package* — the specials scan takes the longest match
+across providers, so `,` still loses to `,,`, and the scope reaches nested content and
+every recorded state; *separators as temporary group delimiters* (the one existing
+mechanism that outranks specials) — `,` becomes a hard close for everything outside a
+group, an environment body inside a value included; *a check of the state alone* — the
+trigger filter is a conservative superset, and it would warn on lists that read
+correctly.
+
+Revisit if: a language must claim a separator character as specials inside its lists
+(then: a token rule for plain characters), or a separator must be a string.
+
+#### Tree shape of a key-value list; the reader is a view [§dd-dr:keyvals-tree-shape]
+
+Status: DECIDED (user; request of the FLM key-value build). Implementation pending on a
+work branch — `dev-docs/keyval-arguments/brief.md`; remove this sentence when it lands.
+
+In list form the argument's group holds entry groups, one-character separator `Chars`
+nodes, and noise. An entry is an untyped group with empty delimiters. Its first child is
+the key, always an untyped group with empty delimiters over the key's nodes; if a
+key-value separator follows, its `Chars` node comes next, then the value as a
+standalone-arguments node ([§dd-dr:standalone-arguments]) whose one argument records the
+spec that read the value, its content designation and its ext. A bare key has neither
+separator node nor value node, so it differs from `key=`. The decisive reason: a callable
+appears only where an argument spec really ran — a plain comma list holds no callable, and
+a key needs no spec — while the value keeps the full argument record. The list form is
+told from the plain form by the content designation the parser records: the group's
+children for a plain value, the group node itself for a list.
+
+The paired reader in `extract` returns a borrowed view (entries, key nodes, key text, the
+value's record). `KeyVals` owns a copied tree, and consumers of a parsed list need the
+document's own nodes; `KeyVals` stays the result of the readers that build trees
+([§dd-dr:parity-parsers]).
+
+Rejected alternatives: *an entry as a specials-form callable named by its key, the value
+its argument* — each key then needs a declared callable spec, and a key cannot hold nodes;
+*an entry as a callable with a key argument and a value argument* — a spec for a key that
+no parser reads, and a callable on every item of a plain list; *a group delimited
+`('key=', '')`* — no content designation (back to unwrapping a lone group by heuristic),
+no recorded spec, no argument ext; *the key as a bare `Chars` node under the
+characters-only option* — a tolerant parse must still hold the offending nodes, and a pass
+that merges chars nodes would join key and separator; *a new node kind or a new callable
+type* — [§dd-dr:closed-core-open-payloads].
+
+Revisit if: the two wrapper groups per entry prove costly for long lists.
+
 ## Generics strategy [§dd-dr:generics]
 
 #### Defer `Rc`/`Arc` genericity [§dd-dr:defer-rc-arc]
@@ -7394,6 +7478,41 @@ part converted elsewhere.
 Revisit if: a downstream byte-string field needs a value-trait counterpart of the wire
 layer's `SerialBytes`, or a language needs a derived type generic over its `Lang`
 (the derives reject generics; a generic mirror is hand-written today).
+
+#### Arguments on their own: an empty-named callable, a dynamic spec with an owner [§dd-dr:standalone-arguments]
+
+Status: DECIDED (user; request of the FLM key-value build). Implementation pending on a
+work branch — `dev-docs/keyval-arguments/brief.md`; remove this sentence when it lands.
+
+A parser may record arguments that follow no trigger — the value of a key — as a
+`Callable` node with an empty name whose children are exactly its argument regions; the
+tree laws already admit it. The language supplies the callable type and the syntax record
+(latexlike family: the specials form, whose name-as-prefix pin and source re-emission
+hold trivially for an empty name; a consumer recognizes the node by its spec, as for
+paragraph-break nodes). The node's spec is `StandaloneArgumentsSpec`: created at parse
+time, it holds its argument specs and an **owner**, the callable spec whose arguments
+were being parsed (a parse-context fact that `parse_declared_arguments` sets). The node's
+parsed arguments are then the spec's declared ones, so the index rule holds and the tree
+serializer is untouched.
+
+The spec serializes as a reference to its owner plus one opaque value per argument spec.
+The owner identifies each argument spec and returns the live one on reading: by default
+among its declared arguments, then through two defaulted hooks of their `ArgumentParser`s
+(the key-value parser answers with the key). The decisive reason: an argument spec holds a
+parser and has no by-value form ([§dd-dr:instance-not-lookup]); a reference needs an
+object the reading program can find again, and a callable spec is the only object that
+has such an identity and leads to argument specs. A language declares nothing per key,
+per list or per language.
+
+Rejected alternatives: *asking the parser of the argument the node sits in* — a
+positional identity: such a node may be staged outside any argument, and a moved node
+loses it; *a table of argument specs* — by value it reverses [§dd-dr:instance-not-lookup],
+by reference it still needs the owner; *one declared holder spec per value spec or per
+list* — the registry overhead this replaces, and every state delta makes another spec;
+*one collector spec written with the trees* — the reading program does not hold it.
+
+Revisit if: another kind of object gains an identity on the reading side and should own
+argument specs (a provider, say) — an addition to the format.
 
 ## Dependencies [§dd-dr:dependencies]
 

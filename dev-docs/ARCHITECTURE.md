@@ -942,6 +942,13 @@ returns (nodes, StopCause) — the caller interprets the ending.
   everything else inherited), so a specials trigger, group opener or command escape
   cannot claim a marker character, while the leading noise and the expression after a
   marker parse under the argument's own state ([§dd-dr:marker-scan-state]).
+- **Key-value arguments — decided, implementation pending on a work branch** (replace
+  this bullet by the description of what was built): `KeyValsArgumentParser` reads a
+  delimited argument once, by stretches that end at top-level separator characters,
+  calls the `ArgumentSpec` of each key for its value, and stages entry groups whose
+  values are standalone-arguments nodes — `Callable` nodes with an empty name; a paired
+  `extract` reader returns a borrowed view ([§dd-dr:keyvals-argument],
+  [§dd-dr:keyvals-tree-shape], [§dd-dr:standalone-arguments]).
 
 Decisions behind this section (full topic: [§dd-dr:parsers-engine]): [§dd-dr:parse-context],
 [§dd-dr:no-context-source] (no source handle; spans and positions come from the reader),
@@ -953,7 +960,8 @@ Decisions behind this section (full topic: [§dd-dr:parsers-engine]): [§dd-dr:p
 [§dd-dr:parse-scoped], [§dd-dr:descent-guard] (the `parse_construct` funnel, the
 guard, the boxed pass-through delta), [§dd-dr:emptiness-surface],
 [§dd-dr:parity-gap-list], [§dd-dr:parity-parsers], [§dd-dr:expression-fallback],
-[§dd-dr:argument-adjacency], [§dd-dr:terminated-argument], [§dd-dr:marker-scan-state].
+[§dd-dr:argument-adjacency], [§dd-dr:terminated-argument], [§dd-dr:marker-scan-state],
+[§dd-dr:keyvals-argument], [§dd-dr:keyvals-tree-shape].
 
 ## Engine and sessions [§dd-arch:engine]
 
@@ -1199,10 +1207,17 @@ session-scoped in Rust code; a session reads then appends. Every read is fail-cl
 validation of untrusted input; the developer description of the serialized form is
 `dev-docs/serialize_schema.md`.
 
+**Decided, implementation pending on a work branch** (replace this paragraph by the
+description of what was built): a spec created at parse time for arguments on their own
+(`StandaloneArgumentsSpec`) travels as a reference to its *owner* — the callable spec
+whose arguments were being parsed — plus one opaque value per argument spec, which the
+owner and its argument parsers write and resolve; the engine, the tree driver and the
+tree format are untouched ([§dd-dr:standalone-arguments]).
+
 Decisions behind this section (full topic: [§dd-dr:serialization]):
 [§dd-dr:serialize-capability-traits], [§dd-dr:instance-not-lookup],
 [§dd-dr:serial-value-model], [§dd-dr:serialize-sessions-segments],
-[§dd-dr:serialize-value-derive].
+[§dd-dr:serialize-value-derive], [§dd-dr:standalone-arguments].
 
 # Generics strategy [§dd-arch:generics]
 
