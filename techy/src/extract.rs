@@ -14,6 +14,8 @@
 //! - [`split_embellishments`] and [`split_tack_on_fields`] — read the two
 //!   argument-content runs that the matching standard argument parsers produce,
 //!   also as a [`KeyVals`].
+//! - [`keyvals_argument`] and [`parsed_keyvals`] — read a key-value list that the
+//!   parser already recorded as one; they return a view, [`ParsedKeyVals`].
 //!
 //! The guide puts these next to the other tree consumers, in [Extracting
 //! content](crate::guide::node_trees#extracting-content-techyextract), and
@@ -45,17 +47,48 @@
 //! assert_eq!(extract::content_as_chars(split.segment(1).unwrap()).unwrap(), "betax,y");
 //! ```
 //!
+//! # The two ways to read keys and values
+//!
+//! `key=value` content is read in one of two ways. Which one applies depends on the
+//! parser of the argument:
+//!
+//! - **The parser records the list.** An argument declared with
+//!   [`KeyValsArgumentParser`](crate::core::constructs::KeyValsArgumentParser) is read as
+//!   a list during the parse. Every key can have a value parser and a parsing state of its
+//!   own, and the entries, keys and values are nodes of the document's tree.
+//!   [`keyvals_argument`] finds them there. It builds no tree and copies no node: the
+//!   nodes it returns are the document's own, with their ids, their annotations and the
+//!   argument record of each value. Use this pair for an argument that you declare
+//!   yourself.
+//! - **The list is split afterwards.** [`parse_keyval`] cuts content that was parsed as
+//!   ordinary nodes, for instance a `{…}` argument, at every top-level `,` and each pair
+//!   at its first top-level `=`, and returns copies in a tree of its own. Use it for
+//!   content whose parser you do not choose, or if the text of the keys and copies of the
+//!   values are all you need.
+//!
+//! The two do not mix. [`parse_keyval`] does not read a recorded list, and
+//! [`keyvals_argument`] does not split anything. They also treat whitespace differently:
+//! [`parse_keyval`] trims every key, whereas for a recorded list the parser has decided
+//! which whitespace belongs to a key, and the reader does not trim.
+//!
 //! # What the helpers take
 //!
 //! [`content_as_chars`] reads any node sequence
 //! (`impl IntoIterator<Item = NodeRef>`): a [`NodeSlice`], an iterator, or a
 //! node's children all work.
 //!
-//! The other helpers take a [`NodeSlice`], because they build a tree and need
-//! the slice's own tree — its parsing state and its source — even when the
-//! slice is empty, which a bare iterator cannot supply.
+//! The helpers that build a tree take a [`NodeSlice`], because they need the
+//! slice's own tree — its parsing state and its source — even when the slice is
+//! empty, which a bare iterator cannot supply.
+//!
+//! [`keyvals_argument`] takes a callable node and the index of an argument, and
+//! [`parsed_keyvals`] the group node of a list.
 //!
 //! # What the helpers return
+//!
+//! [`content_as_chars`] returns text, and [`keyvals_argument`] and
+//! [`parsed_keyvals`] return views of the tree they are given. The rest of this
+//! section is about the helpers that build a tree.
 //!
 //! Splitting can cut *through* a chars node (`\cite{key1,my{x,y}z}`), and a
 //! parsed tree is frozen, so the splitting helpers assemble a new [`NodeTree`]
@@ -139,15 +172,17 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::any::Any;
 use core::fmt;
 use core::ops::Range;
 
 use crate::source::{Source, SourceSpan, Span, TextContent};
+use crate::spec::{ArgumentSpec, StandaloneArgumentsSpec};
 use crate::state::{Lang, ParsingState};
 
 use crate::node::{
-    copy_subtree_into, BuildId, NodeBuildError, NodeId, NodeKind, NodeRef, NodeSlice,
-    NodeTree, NodeTreeBuilder,
+    copy_subtree_into, ArgumentExt, BuildId, NodeBuildError, NodeId, NodeKind, NodeRef,
+    NodeSlice, NodeTree, NodeTreeBuilder, ParsedArgument,
 };
 
 // --- errors -----------------------------------------------------------------------------
@@ -163,7 +198,7 @@ pub enum ExtractError {
     /// The content contains a node that cannot be read as characters. A helper reads
     /// `Chars` nodes, skips comments, and reads the children of groups and lists; any
     /// other node, in practice a callable, is reported. [`content_as_chars`] reports
-    /// this error, and so does [`parse_keyval`] for a key.
+    /// this error, and so do [`parse_keyval`] and [`ParsedKeyValEntry::key`] for a key.
     NonCharsContent {
         /// The node, in the tree of the input nodes.
         node: NodeId,
@@ -174,9 +209,27 @@ pub enum ExtractError {
     /// neither whitespace, nor a comment, nor an entry of the form that the helper
     /// reads. The input is then not the content of an argument of the kind that the
     /// helper is meant for.
+    ///
+    /// [`keyvals_argument`] and [`parsed_keyvals`] report this error for a node that does
+    /// not have the structure of a recorded key-value list.
     UnexpectedContent {
         /// The node, in the tree of the input nodes.
         node: NodeId,
+    },
+    /// [`keyvals_argument`] was called on a node that is not a `Callable` node.
+    NotACallable {
+        /// The node.
+        node: NodeId,
+    },
+    /// [`keyvals_argument`] was called with an index that is not less than the number of
+    /// arguments of the callable.
+    ArgumentIndexOutOfRange {
+        /// The callable.
+        node: NodeId,
+        /// The requested index.
+        index: usize,
+        /// The number of arguments of the callable.
+        count: usize,
     },
     /// Building the result tree failed. If the variant of [`NodeBuildError`] is
     /// [`ExtMintFailed`](NodeBuildError::ExtMintFailed), [`Lang::make_node_ext`]
@@ -208,6 +261,17 @@ impl fmt::Display for ExtractError {
                 "Unexpected node {}: the content may consist only of whitespace, comments \
                  and entries of the expected form",
                 node.index()
+            ),
+            ExtractError::NotACallable { node } => {
+                write!(f, "Invalid node {}: the node is not a callable", node.index())
+            }
+            ExtractError::ArgumentIndexOutOfRange { node, index, count } => write!(
+                f,
+                "Invalid argument index {} for callable node {} (the callable has {} \
+                 arguments)",
+                index,
+                node.index(),
+                count
             ),
             ExtractError::Build(error) => {
                 write!(f, "Failed to build the result tree: {}", error)
@@ -1413,6 +1477,572 @@ impl<L: Lang, B> fmt::Debug for KeyValEntry<'_, L, B> {
     }
 }
 
+// --- keyvals_argument / parsed_keyvals --------------------------------------------------
+//
+// The readers of the tree that `KeyValsArgumentParser` records
+// ([§dd-dr:keyvals-tree-shape]). `parsed_keyvals` checks the structure once; the views
+// then find their nodes again on every call, which is what keeps them `Copy`.
+
+/// What a key-value argument holds: a list of entries, or a plain value.
+///
+/// Returned by [`keyvals_argument`]. Only an argument whose parser accepts the plain form
+/// ([`with_plain_form`](crate::core::constructs::KeyValsArgumentParser::with_plain_form))
+/// can be a plain value.
+pub enum KeyValsArgument<'t, L: Lang, A = ()> {
+    /// The argument is a plain value, as in `\item[My tag]`: its content nodes, as
+    /// [`NodeRef::argument_content_nodes`] returns them.
+    Plain(NodeSlice<'t, L, A>),
+    /// The argument is a list, as in `\item[tag=x, draft]`.
+    List(ParsedKeyVals<'t, L, A>),
+}
+
+impl<L: Lang, A> Clone for KeyValsArgument<'_, L, A> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<L: Lang, A> Copy for KeyValsArgument<'_, L, A> {}
+
+impl<L: Lang, A> fmt::Debug for KeyValsArgument<'_, L, A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            KeyValsArgument::Plain(content) => f.debug_tuple("Plain").field(content).finish(),
+            KeyValsArgument::List(list) => f.debug_tuple("List").field(list).finish(),
+        }
+    }
+}
+
+/// Reads argument `index` of the callable `node`, an argument parsed by
+/// [`KeyValsArgumentParser`](crate::core::constructs::KeyValsArgumentParser).
+///
+/// Returns `None` if the argument is absent. The result is a view: it holds the nodes of
+/// the tree of `node`, and nothing is copied.
+///
+/// The value of an entry is an argument, too. If its parser is a `KeyValsArgumentParser`,
+/// this function reads it in the same way, from the node of the value; see
+/// [`ParsedKeyValValue`].
+///
+/// ```
+/// use std::sync::Arc;
+/// use techy::core::constructs::{KeyValsArgumentParser, KeyValsSyntax, KeyValsValueGroup};
+/// use techy::core::specs::{ArgumentSpec, Package};
+/// use techy::core::token::GroupRule;
+/// use techy::core::{Language, ParsingState};
+/// use techy::error::Recovery;
+/// use techy::extract::{self, KeyValsArgument};
+/// use techy::latexlike::{
+///     standalone_arguments_form, CallableType, GroupType, Latexlike, LatexlikeDriver,
+///     MacroSpec,
+/// };
+///
+/// let pair = |open: &str, close: &str| {
+///     Arc::new(GroupRule { group_type: GroupType::Content, open: open.into(), close: close.into() })
+/// };
+/// let options = KeyValsArgumentParser::any_of(
+///     [pair("[", "]")],
+///     KeyValsSyntax::new(KeyValsValueGroup::Rules(vec![pair("{", "}")])),
+/// )
+/// .optional()
+/// .with_plain_form(None)
+/// .with_standalone_arguments_form(standalone_arguments_form());
+///
+/// let mut package: Package<Latexlike> = Package::new("mydefs");
+/// package.insert(
+///     CallableType::Macro,
+///     "item",
+///     Arc::new(MacroSpec::new(vec![Arc::new(ArgumentSpec::new(options, "options"))])),
+/// );
+/// let language: Language<Latexlike> = Language::new(
+///     LatexlikeDriver::new(Recovery::Strict),
+///     ParsingState::lang_initial_with_packages([package]).expect("seed state"),
+/// );
+///
+/// let result = language.parse(r"\item[tag = {A, B}, draft]").unwrap();
+/// let item = result.tree.root().child(0).unwrap();
+/// let Some(KeyValsArgument::List(list)) = extract::keyvals_argument(item, 0).unwrap() else {
+///     panic!("this argument is a list")
+/// };
+/// assert_eq!(list.len(), 2);
+/// let tag = list.get("tag").unwrap().value().unwrap();
+/// assert_eq!(extract::content_as_chars(tag.content().unwrap()).unwrap(), "A, B");
+/// // A bare key is an entry without a value.
+/// assert!(list.get("draft").unwrap().value().is_none());
+///
+/// let result = language.parse(r"\item[My tag]").unwrap();
+/// let item = result.tree.root().child(0).unwrap();
+/// let Some(KeyValsArgument::Plain(content)) = extract::keyvals_argument(item, 0).unwrap() else {
+///     panic!("this argument is a plain value")
+/// };
+/// assert_eq!(extract::content_as_chars(content).unwrap(), "My tag");
+/// ```
+///
+/// # How the two forms are told apart
+///
+/// By the content that the parser designated ([`ContentNodes`](crate::core::node::ContentNodes)):
+///
+/// - The content of a **list** is one node of the argument's region, the group of the list
+///   itself. The list is then read by [`parsed_keyvals`].
+/// - The content of a **plain value** is the children of a group.
+///
+/// The function cannot tell which parser read the argument, so use it only for an argument
+/// that a `KeyValsArgumentParser` read. An argument of another parser gives an error in some
+/// cases, for instance a single token, as in `\frac 1 2`, but not in all:
+///
+/// - If its content is the children of a group, as
+///   [`GroupArgumentParser`](crate::core::constructs::GroupArgumentParser) records a `{…}`
+///   argument, it is returned as a plain value, even if it contains a separator: this
+///   function does not split content. See [`parse_keyval`] for that.
+/// - If its content is the group node itself, as
+///   [`ExpressionParser`](crate::core::constructs::ExpressionParser) records it, the group
+///   is read as a list. `{}` and even `{a}` then give a list without entries, by the rule
+///   for separators of [`parsed_keyvals`].
+///
+/// # Errors
+///
+/// [`ExtractError::NotACallable`] and [`ExtractError::ArgumentIndexOutOfRange`] if there
+/// is no such argument.
+///
+/// [`ExtractError::UnexpectedContent`] if the content is of neither form. The error names
+/// the first content node, or `node` if the content is empty. If the content is a list,
+/// also every error of [`parsed_keyvals`].
+pub fn keyvals_argument<'t, L: Lang, A>(
+    node: NodeRef<'t, L, A>,
+    index: usize,
+) -> Result<Option<KeyValsArgument<'t, L, A>>, ExtractError> {
+    let arguments = node.arguments().ok_or(ExtractError::NotACallable { node: node.id() })?;
+    let argument = arguments.get(index).ok_or(ExtractError::ArgumentIndexOutOfRange {
+        node: node.id(),
+        index,
+        count: arguments.len(),
+    })?;
+    let (Some(region), Some(content)) = (&argument.region, node.argument_content_nodes(index))
+    else {
+        return Ok(None);
+    };
+    let parent = region.content_parent();
+    if parent == node.id() {
+        if let (Some(list), 1) = (content.first(), content.len()) {
+            return Ok(Some(KeyValsArgument::List(parsed_keyvals(list)?)));
+        }
+    } else if node.tree().get(parent).is_some_and(|parent| parent.is_group()) {
+        return Ok(Some(KeyValsArgument::Plain(content)));
+    }
+    let unexpected = content.first().unwrap_or(node);
+    Err(ExtractError::UnexpectedContent { node: unexpected.id() })
+}
+
+/// Reads the group node of a key-value list that
+/// [`KeyValsArgumentParser`](crate::core::constructs::KeyValsArgumentParser) recorded.
+///
+/// This is the function for a program that already holds a node and knows that it is a list.
+/// To read an argument of a callable, or the value of an entry, use [`keyvals_argument`]
+/// instead: it finds this node, and it also handles an absent argument and a plain value.
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use techy::core::constructs::{KeyValsArgumentParser, KeyValsSyntax, KeyValsValueGroup};
+/// # use techy::core::specs::{ArgumentSpec, Package};
+/// # use techy::core::{Language, ParsingState};
+/// # use techy::error::Recovery;
+/// # use techy::extract;
+/// # use techy::latexlike::{
+/// #     standalone_arguments_form, CallableType, GroupType, Latexlike, LatexlikeDriver,
+/// #     MacroSpec,
+/// # };
+/// # let options = KeyValsArgumentParser::new(
+/// #     GroupType::Content,
+/// #     KeyValsSyntax::new(KeyValsValueGroup::Class(GroupType::Content)),
+/// # )
+/// # .with_standalone_arguments_form(standalone_arguments_form());
+/// # let mut package: Package<Latexlike> = Package::new("mydefs");
+/// # package.insert(
+/// #     CallableType::Macro,
+/// #     "plot",
+/// #     Arc::new(MacroSpec::new(vec![Arc::new(ArgumentSpec::new(options, "options"))])),
+/// # );
+/// # let language: Language<Latexlike> = Language::new(
+/// #     LatexlikeDriver::new(Recovery::Strict),
+/// #     ParsingState::lang_initial_with_packages([package]).expect("seed state"),
+/// # );
+/// // The argument of `\plot` is a list without the plain form.
+/// let result = language.parse(r"\plot{color=red, draft}").unwrap();
+/// let plot = result.tree.root().child(0).unwrap();
+/// let group = plot.child(0).unwrap();
+/// let list = extract::parsed_keyvals(group).unwrap();
+/// assert_eq!(list.len(), 2);
+/// assert_eq!(list.entry(1).unwrap().key().unwrap(), "draft");
+/// ```
+///
+/// # What is a list
+///
+/// The function checks the nodes of the list and of its entries, and nothing below them.
+/// It reads what the nodes record and never where they stand in the source, so it also
+/// accepts a list that a [`transform`](crate::transform) pass has changed. Below, a
+/// *wrapper* is a group without a class ([`NodeRef::group_type`]) and with empty
+/// delimiters.
+///
+/// - **The list** is a group with a class.
+/// - **An entry** is a wrapper among the children of the list. Its first child is the
+///   *key*, another wrapper.
+/// - **The value** of an entry is a callable node whose spec is a
+///   [`StandaloneArgumentsSpec`] and which records one argument. Only characters and
+///   comments can stand between the key and the value, and an entry with a separator after
+///   its key has a value. Whatever follows the value is not checked: in a tolerant parse,
+///   it is the content that was reported as
+///   [`UnexpectedContentAfterValue`](crate::core::constructs::UnexpectedContentAfterValue).
+/// - **Between the entries**, the list holds comments, whitespace and separators. The
+///   tree does not record which characters the parser was configured with. A
+///   [`Chars`](NodeKind::Chars) node therefore counts as a separator if it consists of one
+///   character, repeated or surrounded by whitespace at will, that is the same in the
+///   whole list. The same rule applies between a key and its value.
+///
+/// These rules do not detect every group that is no list. An ordinary group that is empty,
+/// or whose text is one repeated character, such as `{a}` or `{---}`, reads as a list
+/// without entries, and its text is lost without an error.
+///
+/// The nodes of a key or a value can be of any kind and number.
+///
+/// # Errors
+///
+/// [`ExtractError::UnexpectedContent`] for the first node that breaks these rules: `list`
+/// itself, a child of the list, or a child of an entry. A key without text is not an
+/// error here; [`ParsedKeyValEntry::key`] reports it.
+pub fn parsed_keyvals<'t, L: Lang, A>(
+    list: NodeRef<'t, L, A>,
+) -> Result<ParsedKeyVals<'t, L, A>, ExtractError> {
+    if list.group_type().is_none() {
+        return Err(ExtractError::UnexpectedContent { node: list.id() });
+    }
+    let mut separator = None;
+    for child in list.children() {
+        if child.is_group() {
+            read_entry(child)?;
+        } else if !is_filler(&child, &mut separator) {
+            return Err(ExtractError::UnexpectedContent { node: child.id() });
+        }
+    }
+    Ok(ParsedKeyVals { list })
+}
+
+/// Whether `node` is a group without a class and with empty delimiters, the form of an
+/// entry and of a key.
+fn is_wrapper<L: Lang, A>(node: &NodeRef<'_, L, A>) -> bool {
+    node.group_type().is_none() && node.group_delimiters() == Some(("", ""))
+}
+
+/// Whether `node` is a comment, whitespace or a separator. The first separator seen sets
+/// `separator`, and every further one must be the same character.
+fn is_filler<L: Lang, A>(node: &NodeRef<'_, L, A>, separator: &mut Option<char>) -> bool {
+    match node.chars() {
+        Some(text) => text
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .all(|c| *separator.get_or_insert(c) == c),
+        None => node.is_comment(),
+    }
+}
+
+/// Reads one entry of a list, and checks it (the rules of [`parsed_keyvals`]).
+fn read_entry<L: Lang, A>(
+    node: NodeRef<'_, L, A>,
+) -> Result<ParsedKeyValEntry<'_, L, A>, ExtractError> {
+    let unexpected = |node: NodeRef<'_, L, A>| ExtractError::UnexpectedContent { node: node.id() };
+    if !is_wrapper(&node) {
+        return Err(unexpected(node));
+    }
+    let key = node.child(0).filter(is_wrapper).ok_or_else(|| unexpected(node))?;
+    let mut separator = None;
+    for child in node.children().iter().skip(1) {
+        if let Some(argument) = standalone_argument(&child) {
+            let value = ParsedKeyValValue { node: child, argument };
+            return Ok(ParsedKeyValEntry { node, key, value: Some(value) });
+        }
+        if !is_filler(&child, &mut separator) {
+            return Err(unexpected(child));
+        }
+    }
+    // A separator without a value: the value was removed, or replaced by characters.
+    if separator.is_some() {
+        return Err(unexpected(node));
+    }
+    Ok(ParsedKeyValEntry { node, key, value: None })
+}
+
+/// The argument of a node that records one argument on its own; `None` for any other node.
+fn standalone_argument<'t, L: Lang, A>(
+    node: &NodeRef<'t, L, A>,
+) -> Option<&'t ParsedArgument<L>> {
+    let spec: &dyn Any = &**node.spec()?;
+    if !spec.is::<StandaloneArgumentsSpec<L>>() {
+        return None;
+    }
+    match node.arguments()?.arguments.as_slice() {
+        [argument] => Some(argument),
+        _ => None,
+    }
+}
+
+/// A key-value list in a parsed tree: a view of its entries, returned by
+/// [`parsed_keyvals`] and [`keyvals_argument`].
+///
+/// The entries are in source order with duplicate keys preserved, reachable by position
+/// with [`entry`](Self::entry), in order with [`iter`](Self::iter), and by name with
+/// [`get`](Self::get), which answers with the last entry of that name.
+///
+/// The view is `Copy` and borrows the tree. Unlike a [`KeyVals`], it holds no nodes of its
+/// own: every node reached through it is a node of the tree that was read. Each call goes
+/// through the children of the list, so use `iter` rather than `entry` in a loop.
+pub struct ParsedKeyVals<'t, L: Lang, A = ()> {
+    /// Checked by [`parsed_keyvals`]: every group among its children is an entry.
+    list: NodeRef<'t, L, A>,
+}
+
+impl<'t, L: Lang, A> ParsedKeyVals<'t, L, A> {
+    /// Returns the group node of the list, with the delimiters of the argument.
+    pub fn list(&self) -> NodeRef<'t, L, A> {
+        self.list
+    }
+
+    /// Returns the number of entries, counting duplicate keys separately.
+    pub fn len(&self) -> usize {
+        self.entries().count()
+    }
+
+    /// Returns whether there are no entries at all.
+    pub fn is_empty(&self) -> bool {
+        self.entries().next().is_none()
+    }
+
+    /// Returns entry `i`, counting from `0` in source order, or `None` if there is no such
+    /// entry.
+    pub fn entry(&self, i: usize) -> Option<ParsedKeyValEntry<'t, L, A>> {
+        self.entries().nth(i)
+    }
+
+    /// Returns the entries in source order, duplicate keys included.
+    pub fn iter(&self) -> impl Iterator<Item = ParsedKeyValEntry<'t, L, A>> {
+        self.entries()
+    }
+
+    /// Returns the **last** entry whose key text is `key`, or `None` if there is none.
+    ///
+    /// The last one is the value in effect under LaTeX's keyval override behavior. Earlier
+    /// occurrences of the same key are still reachable through [`iter`](Self::iter).
+    ///
+    /// `key` is compared with [`ParsedKeyValEntry::key`] as it is, without trimming either.
+    /// An entry whose key has no text is skipped.
+    pub fn get(&self, key: &str) -> Option<ParsedKeyValEntry<'t, L, A>> {
+        self.entries().rev().find(|entry| entry.key().is_ok_and(|text| text == key))
+    }
+
+    fn entries(&self) -> impl DoubleEndedIterator<Item = ParsedKeyValEntry<'t, L, A>> {
+        // Every child that is no entry was accepted as filler, which `read_entry` refuses.
+        self.list.children().iter().filter_map(|child| read_entry(child).ok())
+    }
+}
+
+impl<L: Lang, A> Clone for ParsedKeyVals<'_, L, A> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<L: Lang, A> Copy for ParsedKeyVals<'_, L, A> {}
+
+impl<L: Lang, A> fmt::Debug for ParsedKeyVals<'_, L, A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.entries()).finish()
+    }
+}
+
+/// One entry of a [`ParsedKeyVals`]: its key and, when it has one, its value.
+///
+/// Obtained from [`ParsedKeyVals::get`], [`ParsedKeyVals::entry`], or
+/// [`ParsedKeyVals::iter`].
+pub struct ParsedKeyValEntry<'t, L: Lang, A = ()> {
+    node: NodeRef<'t, L, A>,
+    key: NodeRef<'t, L, A>,
+    value: Option<ParsedKeyValValue<'t, L, A>>,
+}
+
+impl<'t, L: Lang, A> ParsedKeyValEntry<'t, L, A> {
+    /// Returns the group node of the entry. Its children are the key, and for an entry
+    /// with a value, the separator and the value with what stands around them.
+    pub fn node(&self) -> NodeRef<'t, L, A> {
+        self.node
+    }
+
+    /// Returns the group node of the key. Every entry has one, with no children if the key
+    /// is empty.
+    pub fn key_node(&self) -> NodeRef<'t, L, A> {
+        self.key
+    }
+
+    /// Returns the nodes of the key: the children of [`key_node`](Self::key_node).
+    pub fn key_nodes(&self) -> NodeSlice<'t, L, A> {
+        self.key.children()
+    }
+
+    /// Returns the text of the key, by the rule of [`content_as_chars`]: comments and the
+    /// delimiters of groups are left out, so the key text of `{title}=x` is `title`.
+    ///
+    /// The text is not trimmed. By default the parser leaves the whitespace around a key
+    /// out of the key
+    /// ([`trim_key_whitespace`](crate::core::constructs::KeyValsSyntax::trim_key_whitespace)).
+    /// The text is allocated only if the key consists of several pieces.
+    ///
+    /// # Errors
+    ///
+    /// [`ExtractError::NonCharsContent`] if the key contains a callable, and so has no
+    /// text. The other entries of the list, and the value of this one, can be read all the
+    /// same.
+    pub fn key(&self) -> Result<Cow<'t, str>, ExtractError> {
+        content_as_chars(self.key_nodes())
+    }
+
+    /// Returns the value, or `None` for a bare key.
+    ///
+    /// `draft` is a bare key. `draft=` has a value, and by default its content is empty. A
+    /// value can also be an absent argument; see the [three
+    /// kinds](crate::core::constructs::KeyValsArgumentParser#values) and
+    /// [`ParsedKeyValValue::is_provided`].
+    pub fn value(&self) -> Option<ParsedKeyValValue<'t, L, A>> {
+        self.value
+    }
+}
+
+impl<L: Lang, A> Clone for ParsedKeyValEntry<'_, L, A> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<L: Lang, A> Copy for ParsedKeyValEntry<'_, L, A> {}
+
+impl<L: Lang, A> fmt::Debug for ParsedKeyValEntry<'_, L, A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParsedKeyValEntry")
+            .field("key", &self.key())
+            .field("value", &self.value)
+            .finish()
+    }
+}
+
+/// The value of a [`ParsedKeyValEntry`]: an argument that the value parser of the key
+/// read, with everything that a parsed argument records.
+///
+/// If the parser of the value is itself a
+/// [`KeyValsArgumentParser`](crate::core::constructs::KeyValsArgumentParser), pass
+/// [`node`](Self::node) to [`keyvals_argument`], with the index `0`. The result is a list, a
+/// plain value if that parser accepts the plain form, or `None` if the value is absent.
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use techy::core::constructs::{KeyValsArgumentParser, KeyValsSyntax, KeyValsValueGroup};
+/// # use techy::core::specs::{ArgumentSpec, Package};
+/// # use techy::core::{Language, ParsingState};
+/// # use techy::error::Recovery;
+/// # use techy::extract::{self, KeyValsArgument};
+/// # use techy::latexlike::{
+/// #     standalone_arguments_form, CallableType, GroupType, Latexlike, LatexlikeDriver,
+/// #     MacroSpec,
+/// # };
+/// # let list = || {
+/// #     KeyValsArgumentParser::new(
+/// #         GroupType::Content,
+/// #         KeyValsSyntax::new(KeyValsValueGroup::Class(GroupType::Content)),
+/// #     )
+/// #     .with_standalone_arguments_form(standalone_arguments_form())
+/// # };
+/// # let options = list().with_key("style", Arc::new(ArgumentSpec::new(list(), "style")));
+/// # let mut package: Package<Latexlike> = Package::new("mydefs");
+/// # package.insert(
+/// #     CallableType::Macro,
+/// #     "plot",
+/// #     Arc::new(MacroSpec::new(vec![Arc::new(ArgumentSpec::new(options, "options"))])),
+/// # );
+/// # let language: Language<Latexlike> = Language::new(
+/// #     LatexlikeDriver::new(Recovery::Strict),
+/// #     ParsingState::lang_initial_with_packages([package]).expect("seed state"),
+/// # );
+/// // The parser of the key `style` is a `KeyValsArgumentParser`, too.
+/// let result = language.parse(r"\plot{style={color=red, width=2}, draft}").unwrap();
+/// let plot = result.tree.root().child(0).unwrap();
+/// let Some(KeyValsArgument::List(options)) = extract::keyvals_argument(plot, 0).unwrap() else {
+///     panic!("this argument is a list")
+/// };
+/// let style = options.get("style").unwrap().value().unwrap();
+/// let Some(KeyValsArgument::List(style)) = extract::keyvals_argument(style.node(), 0).unwrap()
+/// else {
+///     panic!("this value is a list")
+/// };
+/// let color = style.get("color").unwrap().value().unwrap();
+/// assert_eq!(extract::content_as_chars(color.content().unwrap()).unwrap(), "red");
+/// ```
+pub struct ParsedKeyValValue<'t, L: Lang, A = ()> {
+    node: NodeRef<'t, L, A>,
+    argument: &'t ParsedArgument<L>,
+}
+
+impl<'t, L: Lang, A> ParsedKeyValValue<'t, L, A> {
+    /// Returns the node of the value: a callable node with an empty name and a
+    /// [`StandaloneArgumentsSpec`], whose argument `0` is the value.
+    pub fn node(&self) -> NodeRef<'t, L, A> {
+        self.node
+    }
+
+    /// Returns the argument spec that the value was parsed against.
+    pub fn spec(&self) -> &'t Arc<ArgumentSpec<L>> {
+        &self.argument.spec
+    }
+
+    /// Returns whether the value parser provided the argument.
+    ///
+    /// The default value parser always does: the value of `key=` is provided, and its
+    /// content is empty. A value is not provided if its parser reported the argument as
+    /// absent, for instance a parser of an optional `[…]` for `key=`. See the [three
+    /// kinds](crate::core::constructs::KeyValsArgumentParser#values).
+    pub fn is_provided(&self) -> bool {
+        self.argument.is_provided()
+    }
+
+    /// Returns all nodes of the value: delimiters, and the whitespace and comments around
+    /// the content, included. `None` if the value is not provided.
+    pub fn nodes(&self) -> Option<NodeSlice<'t, L, A>> {
+        self.node.argument_nodes(0)
+    }
+
+    /// Returns the content nodes that the value parser designated, for instance the
+    /// children of the group for `key={a, b}`. `None` if the value is not provided.
+    pub fn content(&self) -> Option<NodeSlice<'t, L, A>> {
+        self.node.argument_content_nodes(0)
+    }
+
+    /// Returns the extension data of the argument
+    /// ([`ParsedArgument::ext`]). `None` if the value is not provided.
+    pub fn ext(&self) -> Option<&'t ArgumentExt<L>> {
+        self.argument.ext.as_ref()
+    }
+}
+
+impl<L: Lang, A> Clone for ParsedKeyValValue<'_, L, A> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<L: Lang, A> Copy for ParsedKeyValValue<'_, L, A> {}
+
+impl<L: Lang, A> fmt::Debug for ParsedKeyValValue<'_, L, A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParsedKeyValValue")
+            .field("node", &self.node)
+            .field("content", &self.content())
+            .finish()
+    }
+}
+
 #[cfg(test)]
 // The owned-content fixture mints node extensions through `Lang::make_node_ext` and
 // hands the result to `NodeTreeBuilder::add`, the way the parser does. `Latexlike`'s
@@ -1421,15 +2051,24 @@ impl<L: Lang, B> fmt::Debug for KeyValEntry<'_, L, B> {
 #[allow(clippy::let_unit_value)]
 mod tests {
     use super::*;
+    use crate::constructs::{
+        GroupArgumentParser, KeyValsArgumentParser, KeyValsSyntax, KeyValsValueGroup,
+        MarkerArgumentParser,
+    };
     use crate::engine::Language;
-    use crate::latexlike::Latexlike;
-    use crate::node::NodeTree;
+    use crate::error::Recovery;
+    use crate::latexlike::{
+        standalone_arguments_form, CallableType, GroupType, Latexlike, MacroSpec,
+    };
+    use crate::node::{validate_tree, GroupData, NodeTree};
+    use crate::spec::ArgumentParser;
+    use crate::token::GroupRule;
+    use crate::transform::{Restage, RestageContext, RestagedArgument, TreeRestager};
 
     /// Parse `input` with the latexlike preset plus the minilatex package (strict;
     /// minilatex supplies the typography specials these tests lean on — the seed
     /// itself defines only `\begin`/`\end`).
     fn parse(input: &str) -> NodeTree<Latexlike> {
-        use crate::error::Recovery;
         use crate::latexlike::minidefs::minilatex_package;
         use crate::latexlike::LatexlikeDriver;
         use crate::state::ParsingState;
@@ -2066,5 +2705,518 @@ mod tests {
         // The protected group's interior flattens comma included — the split never
         // entered it.
         assert_eq!(keys, ["k1", "k2x,y", "k3"]);
+    }
+
+    // --- keyvals_argument / parsed_keyvals ----------------------------------------------
+
+    /// A list `[…]` with the plain form. The key `see` has a list `{…}` as its value, the
+    /// key `star` an optional marker, and every other key the default value.
+    fn keyvals_parser() -> KeyValsArgumentParser<Latexlike> {
+        let rule = Arc::new(GroupRule {
+            group_type: GroupType::Content,
+            open: "[".into(),
+            close: "]".into(),
+        });
+        let syntax = || KeyValsSyntax::new(KeyValsValueGroup::Class(GroupType::Content));
+        let see = KeyValsArgumentParser::new(GroupType::Content, syntax())
+            .with_standalone_arguments_form(standalone_arguments_form());
+        KeyValsArgumentParser::any_of([rule], syntax())
+            .optional()
+            .with_plain_form(None)
+            .with_standalone_arguments_form(standalone_arguments_form())
+            .with_key("see", Arc::new(ArgumentSpec::new(see, "see")))
+            .with_key("star", Arc::new(ArgumentSpec::new(MarkerArgumentParser::new("*"), "star")))
+    }
+
+    /// Parses `input`, in which `\kv` takes one argument read by `parser`, `\b` a mandatory
+    /// argument, and `\n` none.
+    fn parse_kv(
+        parser: impl ArgumentParser<Latexlike> + 'static,
+        recovery: Recovery,
+        input: &str,
+    ) -> NodeTree<Latexlike> {
+        use crate::latexlike::LatexlikeDriver;
+        use crate::scopes::Package;
+        use crate::state::ParsingState;
+        let mut package = Package::new("test");
+        let argument = Arc::new(ArgumentSpec::new_unnamed(parser));
+        package.insert(CallableType::Macro, "kv", Arc::new(MacroSpec::new(vec![argument])));
+        package.define_macro("b", ["m"]).unwrap();
+        package.define_macro("n", [""; 0]).unwrap();
+        let language: Language<Latexlike> = Language::new(
+            LatexlikeDriver::new(recovery),
+            ParsingState::lang_initial_with_packages([package]).expect("seed state"),
+        );
+        let result = language.parse(input).expect("test inputs parse");
+        assert_eq!(result.diagnostics.is_empty(), matches!(recovery, Recovery::Strict));
+        result.tree
+    }
+
+    /// `\kv` + `input`, a strict parse with [`keyvals_parser`].
+    fn kv(input: &str) -> NodeTree<Latexlike> {
+        parse_kv(keyvals_parser(), Recovery::Strict, &format!(r"\kv{input}"))
+    }
+
+    /// The list that the first node of the tree has as its argument.
+    fn list_of<A>(tree: &NodeTree<Latexlike, A>) -> ParsedKeyVals<'_, Latexlike, A> {
+        match keyvals_argument(tree.root().child(0).unwrap(), 0) {
+            Ok(Some(KeyValsArgument::List(list))) => list,
+            _ => panic!("expected a list"),
+        }
+    }
+
+    fn text<A>(nodes: Option<NodeSlice<'_, Latexlike, A>>) -> String {
+        content_as_chars(nodes.expect("provided")).unwrap().into_owned()
+    }
+
+    /// The entries of a list as `key` or `key=content`.
+    fn summary<A>(list: ParsedKeyVals<'_, Latexlike, A>) -> Vec<String> {
+        list.iter()
+            .map(|entry| match entry.value() {
+                Some(value) => format!("{}={}", entry.key().unwrap(), text(value.content())),
+                None => entry.key().unwrap().into_owned(),
+            })
+            .collect()
+    }
+
+    fn unexpected(node: NodeRef<'_, Latexlike>) -> ExtractError {
+        ExtractError::UnexpectedContent { node: node.id() }
+    }
+
+    #[test]
+    fn parsed_keyvals_gives_the_entries_in_order() {
+        let tree = kv("[ a = 1 , b,, a={2,3}%c\n, {c}d = ]");
+        let list = list_of(&tree);
+        assert_eq!(summary(list), ["a=1", "b", "a=2,3", "cd="]);
+        assert_eq!((list.len(), list.is_empty()), (4, false));
+        assert_eq!(list.list().group_delimiters(), Some(("[", "]")));
+
+        assert_eq!(list.entry(1).unwrap().key().unwrap(), "b");
+        assert!(list.entry(4).is_none());
+        // The last of two equal keys, by the exact text.
+        assert_eq!(list.get("a").unwrap().node().id(), list.entry(2).unwrap().node().id());
+        assert_eq!(list.get("cd").unwrap().key_nodes().len(), 2);
+        assert!(list.get(" a").is_none());
+
+        // A key in one piece is borrowed.
+        assert!(matches!(list.entry(0).unwrap().key(), Ok(Cow::Borrowed("a"))));
+        // The nodes are the document's own.
+        let entry = list.entry(0).unwrap();
+        assert_eq!(entry.node().parent().unwrap().id(), list.list().id());
+        assert_eq!(entry.key_node().parent().unwrap().id(), entry.node().id());
+
+        let tree = kv("[ , ]");
+        assert!(list_of(&tree).is_empty());
+        assert_eq!(list_of(&tree).len(), 0);
+        assert!(list_of(&tree).get("").is_none());
+    }
+
+    #[test]
+    fn parsed_keyvals_does_not_trim_keys() {
+        let syntax = KeyValsSyntax {
+            trim_key_whitespace: false,
+            ..KeyValsSyntax::new(KeyValsValueGroup::Class(GroupType::Content))
+        };
+        let parser = KeyValsArgumentParser::new(GroupType::Content, syntax)
+            .with_standalone_arguments_form(standalone_arguments_form());
+        let tree = parse_kv(parser, Recovery::Strict, r"\kv{ a =1}");
+        let list = list_of(&tree);
+        assert_eq!(list.entry(0).unwrap().key().unwrap(), " a ");
+        assert!(list.get(" a ").is_some());
+        assert!(list.get("a").is_none());
+    }
+
+    #[test]
+    fn a_key_without_text_does_not_disturb_the_other_entries() {
+        let tree = kv(r"[a=1, x\n=2, \b{z}, a=3]");
+        let list = list_of(&tree);
+        assert_eq!(list.len(), 4);
+        let entry = list.entry(1).unwrap();
+        let callable = entry.key_nodes().get(1).unwrap();
+        assert_eq!(entry.key(), Err(ExtractError::NonCharsContent { node: callable.id() }));
+        assert_eq!(text(entry.value().unwrap().content()), "2");
+        assert!(list.entry(2).unwrap().key().is_err());
+        assert_eq!(text(list.get("a").unwrap().value().unwrap().content()), "3");
+        assert!(list.get("x").is_none());
+    }
+
+    #[test]
+    fn keyvals_argument_tells_the_two_forms_apart() {
+        let tree = kv("[My tag]");
+        let argument = keyvals_argument(tree.root().child(0).unwrap(), 0).unwrap();
+        let Some(KeyValsArgument::Plain(content)) = argument else {
+            panic!("expected a plain value, got {argument:?}")
+        };
+        assert_eq!(content.source_text(), Some("My tag"));
+
+        let tree = kv("[]");
+        let argument = keyvals_argument(tree.root().child(0).unwrap(), 0).unwrap();
+        assert!(matches!(argument, Some(KeyValsArgument::Plain(content)) if content.is_empty()));
+
+        // Whitespace before the argument is part of its region and not of the list.
+        let tree = kv(" [My,tag]");
+        assert_eq!(summary(list_of(&tree)), ["My", "tag"]);
+
+        // An absent argument.
+        let tree = kv(" x");
+        assert!(keyvals_argument(tree.root().child(0).unwrap(), 0).unwrap().is_none());
+    }
+
+    #[test]
+    fn keyvals_argument_reports_what_is_no_argument_of_this_kind() {
+        let tree = kv("[a,b]x");
+        let (call, chars) = (tree.root().child(0).unwrap(), tree.root().child(1).unwrap());
+        assert_eq!(
+            keyvals_argument(call, 1).unwrap_err(),
+            ExtractError::ArgumentIndexOutOfRange { node: call.id(), index: 1, count: 1 }
+        );
+        let error = keyvals_argument(chars, 0).unwrap_err();
+        assert_eq!(error, ExtractError::NotACallable { node: chars.id() });
+        assert_eq!(error.to_string(), "Invalid node 2: the node is not a callable");
+
+        // Another parser: a group has the form of a plain value, a single token has
+        // neither form.
+        let parse = |input| {
+            parse_kv(GroupArgumentParser::new(GroupType::Content), Recovery::Strict, input)
+        };
+        let tree = parse(r"\kv{a,b}");
+        let argument = keyvals_argument(tree.root().child(0).unwrap(), 0).unwrap();
+        let Some(KeyValsArgument::Plain(content)) = argument else {
+            panic!("expected a plain value, got {argument:?}")
+        };
+        assert_eq!(content.source_text(), Some("a,b"));
+        for input in [r"\kv a", r"\kv\n"] {
+            let tree = parse(input);
+            let call = tree.root().child(0).unwrap();
+            let token = call.argument_content_nodes(0).unwrap().first().unwrap();
+            assert_eq!(keyvals_argument(call, 0).unwrap_err(), unexpected(token), "{input}");
+        }
+    }
+
+    #[test]
+    fn the_three_kinds_of_value() {
+        let tree = kv("[a, a=, star=, star=*, a = {x} ]");
+        let list = list_of(&tree);
+        // A bare key.
+        assert!(list.entry(0).unwrap().value().is_none());
+        // An empty value.
+        let empty = list.entry(1).unwrap().value().unwrap();
+        assert!(empty.is_provided());
+        assert!(empty.nodes().unwrap().is_empty() && empty.content().unwrap().is_empty());
+        assert!(empty.ext().is_some());
+        // A value that its parser reported absent.
+        let absent = list.entry(2).unwrap().value().unwrap();
+        assert!(!absent.is_provided());
+        assert!(absent.nodes().is_none() && absent.content().is_none() && absent.ext().is_none());
+        assert_eq!(absent.spec().name.as_deref(), Some("star"));
+        assert_eq!(text(list.entry(3).unwrap().value().unwrap().content()), "*");
+
+        // The region holds the noise and the delimiters, the content does not.
+        let value = list.entry(4).unwrap().value().unwrap();
+        assert_eq!(value.nodes().unwrap().source_text(), Some(" {x}"));
+        assert_eq!(value.content().unwrap().source_text(), Some("x"));
+        let node = value.node();
+        assert_eq!(node.name(), Some(""));
+        assert!(Arc::ptr_eq(value.spec(), &node.spec().unwrap().arguments()[0]));
+    }
+
+    #[test]
+    fn a_list_as_a_value() {
+        let tree = kv("[see={sec:a, eq=b}, x]");
+        let see = list_of(&tree).get("see").unwrap().value().unwrap();
+        let inner = parsed_keyvals(see.content().unwrap().first().unwrap()).unwrap();
+        assert_eq!(summary(inner), ["sec:a", "eq=b"]);
+        // The value node is a callable with an argument like any other.
+        assert!(matches!(
+            keyvals_argument(see.node(), 0),
+            Ok(Some(KeyValsArgument::List(list))) if list.list().id() == inner.list().id()
+        ));
+    }
+
+    #[test]
+    fn a_value_whose_list_parser_has_the_plain_form() {
+        // The list `[…]` of `keyvals_parser` is optional and has the plain form.
+        let parser = || {
+            keyvals_parser().with_key("o", Arc::new(ArgumentSpec::new(keyvals_parser(), "o")))
+        };
+        let read = |input: &str| {
+            let tree = parse_kv(parser(), Recovery::Strict, &format!(r"\kv[{input}, x]"));
+            let value = list_of(&tree).get("o").unwrap().value().unwrap();
+            match keyvals_argument(value.node(), 0).unwrap() {
+                Some(KeyValsArgument::List(list)) => format!("list {:?}", summary(list)),
+                Some(KeyValsArgument::Plain(content)) => {
+                    format!("plain {:?}", content.source_text().unwrap_or_default())
+                }
+                None => String::from("absent"),
+            }
+        };
+        assert_eq!(read("o=[a=1, b]"), r#"list ["a=1", "b"]"#);
+        assert_eq!(read("o= [,]"), "list []");
+        assert_eq!(read("o=[My tag]"), r#"plain "My tag""#);
+        assert_eq!(read("o=[{x}]"), r#"plain "{x}""#);
+        assert_eq!(read("o=[]"), "plain \"\"");
+        assert_eq!(read("o="), "absent");
+    }
+
+    #[test]
+    fn misplaced_content_after_a_value_is_left_in_the_entry() {
+        let tree = parse_kv(
+            keyvals_parser(),
+            Recovery::Tolerant,
+            r"\kv[a={1} x\n{y}=z, star=* {2}, b]",
+        );
+        let list = list_of(&tree);
+        assert_eq!(summary(list), ["a=1", "star=*", "b"]);
+        // The value is followed by the pre-space and `x`, `\n`, `{y}` and `=z`.
+        assert_eq!(list.entry(0).unwrap().node().child_count(), 7);
+        assert_eq!(list.entry(0).unwrap().node().child(6).unwrap().chars(), Some("=z"));
+    }
+
+    #[test]
+    fn the_list_views_are_copy() {
+        fn is_copy<T: Copy>(_: T) {}
+        // An annotation type that is not `Copy` puts no bound on the views.
+        let tree = kv("[a=1]").annotate(|_| String::from("note"));
+        let list = list_of(&tree);
+        is_copy(list);
+        is_copy(KeyValsArgument::List(list));
+        is_copy(list.entry(0).unwrap());
+        is_copy(list.entry(0).unwrap().value().unwrap());
+        // What a view returns borrows the tree and not the view.
+        let key = { list.entry(0).unwrap().key().unwrap() };
+        assert_eq!(key, "a");
+        assert_eq!(list.entry(0).unwrap().node().annotation(), "note");
+        assert!(format!("{list:?}").contains("ParsedKeyValEntry"));
+    }
+
+    // --- changed and hand-built lists -----------------------------------------------------
+
+    /// The error type of a visitor that does not fail.
+    type Never = core::convert::Infallible;
+
+    type Cx<'t, 'c> = &'c mut RestageContext<'t, Latexlike, (), ()>;
+
+    /// Stages a chars node with owned text, at the place of `node`.
+    fn stage_chars(cx: Cx<'_, '_>, node: NodeRef<'_, Latexlike>, text: &str) -> BuildId {
+        let kind = NodeKind::chars(TextContent::Owned(text.into()));
+        let (span, state) = (node.span().clone(), node.parsing_state().clone());
+        cx.builder().add(kind, span, state, Vec::new(), (), ()).unwrap()
+    }
+
+    /// The tree after one pass of `visitor`.
+    fn restaged(
+        tree: &NodeTree<Latexlike>,
+        mut visitor: impl FnMut(NodeRef<'_, Latexlike>, Cx<'_, '_>) -> Restage<()>,
+    ) -> NodeTree<Latexlike> {
+        let mut visitor = |node: NodeRef<'_, Latexlike>,
+                           cx: &mut RestageContext<'_, Latexlike, (), ()>| {
+            Ok::<_, Never>(visitor(node, cx))
+        };
+        let output = TreeRestager::new(&mut visitor).restage(tree).unwrap();
+        validate_tree(&output).unwrap();
+        output
+    }
+
+    #[test]
+    fn a_restage_inside_keys_and_values() {
+        // The placeholder `\n` becomes characters, and a comment inside a key disappears.
+        let tree = kv("[k\\n{}y%c\n z = 1, v = \\n{} w, u={\\n}]");
+        assert!(list_of(&tree).entry(0).unwrap().key().is_err());
+        let output = restaged(&tree, |node, cx| match node.name() {
+            Some("n") => Restage::Emit(vec![
+                stage_chars(cx, node, "N"),
+                stage_chars(cx, node, "="),
+                stage_chars(cx, node, ","),
+            ]),
+            _ if node.is_comment() => Restage::Emit(vec![]),
+            _ => Restage::Descend(()),
+        });
+        assert_eq!(summary(list_of(&output)), ["kN=,yz=1", "v=N=, w", "u=N=,"]);
+        assert!(list_of(&output).get("kN=,yz").is_some());
+
+        // Every key becomes one characters node, and every value gets other content.
+        let output = restaged(&output, |node, cx| {
+            if is_wrapper(&node) && node.parent().is_some_and(|parent| is_wrapper(&parent)) {
+                let text = content_as_chars(node.children()).unwrap().to_uppercase();
+                let chars = stage_chars(cx, node, &text);
+                let (span, state) = (node.span().clone(), node.parsing_state().clone());
+                let key = cx.builder().add(node.kind().clone(), span, state, vec![chars], (), ());
+                Restage::Emit(vec![key.unwrap()])
+            } else if node.name() == Some("") {
+                let content = vec![stage_chars(cx, node, "new"), stage_chars(cx, node, "=,")];
+                let argument = cx
+                    .restage_argument_with_content::<Never>(node, 0, content, ())
+                    .unwrap();
+                let value = cx
+                    .restage_invocation::<Never>(node, vec![argument], vec![], ())
+                    .unwrap();
+                Restage::Emit(vec![value])
+            } else {
+                Restage::Descend(())
+            }
+        });
+        let list = list_of(&output);
+        assert_eq!(summary(list), ["KN=,YZ=new=,", "V=new=,", "U=new=,"]);
+        let value = list.get("U").unwrap().value().unwrap();
+        assert!(value.nodes().unwrap().first().unwrap().is_group());
+        assert_eq!(value.content().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_restage_that_removes_a_value() {
+        let tree = kv("[a=1, b]");
+        // The separator stays: this is no bare key.
+        let output = restaged(&tree, |node, _| match node.name() {
+            Some("") => Restage::Emit(vec![]),
+            _ => Restage::Descend(()),
+        });
+        let list = output.root().child(0).unwrap().child(0).unwrap();
+        assert_eq!(parsed_keyvals(list).unwrap_err(), unexpected(list.child(0).unwrap()));
+
+        let output = restaged(&tree, |node, _| match node.name() {
+            Some("") => Restage::Emit(vec![]),
+            _ if node.chars() == Some("=") => Restage::Emit(vec![]),
+            _ => Restage::Descend(()),
+        });
+        assert_eq!(summary(list_of(&output)), ["a", "b"]);
+    }
+
+    /// A hand-built node.
+    enum Shape<'t> {
+        Chars(&'static str),
+        /// A group without a class and with empty delimiters.
+        Wrapper(Vec<Shape<'t>>),
+        /// A group `[…]` with a class.
+        List(Vec<Shape<'t>>),
+        Copied(NodeRef<'t, Latexlike>),
+    }
+
+    /// The tree whose root is `shape`, with owned text throughout.
+    fn built(shape: Shape<'_>) -> NodeTree<Latexlike> {
+        fn stage(builder: &mut NodeTreeBuilder<Latexlike>, shape: Shape<'_>) -> BuildId {
+            let (kind, children) = match shape {
+                Shape::Copied(node) => {
+                    return copy_subtree_into(builder, node, &mut |_| ()).unwrap();
+                }
+                Shape::Chars(text) => {
+                    (NodeKind::chars(TextContent::Owned(text.into())), Vec::new())
+                }
+                Shape::Wrapper(children) => {
+                    (NodeKind::group(GroupData::untyped("", "")), children)
+                }
+                Shape::List(children) => {
+                    (NodeKind::group(GroupData::new(GroupType::Content, "[", "]")), children)
+                }
+            };
+            let children = children.into_iter().map(|child| stage(builder, child)).collect();
+            let span = SourceSpan::entire(&Arc::new(Source::new("<generated>")));
+            let state = Arc::new(ParsingState::lang_initial().expect("seed state"));
+            builder.add(kind, span, state, children, (), ()).unwrap()
+        }
+        let mut builder = NodeTreeBuilder::new();
+        let root = stage(&mut builder, shape);
+        builder.finish(root).unwrap()
+    }
+
+    fn key(text: &'static str) -> Shape<'static> {
+        Shape::Wrapper(vec![Shape::Chars(text)])
+    }
+
+    #[test]
+    fn hand_built_lists() {
+        use Shape::{Chars, Copied, List, Wrapper};
+        let parsed = kv(r"[a=1, \n]");
+        let entries = list_of(&parsed);
+        let value = || Copied(entries.entry(0).unwrap().value().unwrap().node());
+        let call = || Copied(entries.entry(1).unwrap().key_nodes().first().unwrap());
+
+        // Separators can be merged with each other and with whitespace, or missing.
+        let tree = built(List(vec![
+            Chars(", ,"),
+            Wrapper(vec![key("k"), Chars(" ="), Chars(" "), value()]),
+            Wrapper(vec![key("l")]),
+            Chars(" ,\n"),
+            Wrapper(vec![key("m"), value()]),
+        ]));
+        assert_eq!(summary(parsed_keyvals(tree.root()).unwrap()), ["k=1", "l", "m=1"]);
+
+        // The error names the list itself, a child of it, or a child of an entry.
+        fn check(shape: Shape<'_>, path: &[usize]) {
+            let tree = built(shape);
+            let node = path.iter().fold(tree.root(), |node, i| node.child(*i).unwrap());
+            assert_eq!(parsed_keyvals(tree.root()).unwrap_err(), unexpected(node), "{path:?}");
+        }
+        // Not the group of a list.
+        check(Chars("a,b"), &[]);
+        check(Wrapper(vec![key("a")]), &[]);
+        check(call(), &[]);
+        // Children of the list that are no entry.
+        check(List(vec![Wrapper(vec![key("a")]), call()]), &[1]);
+        check(List(vec![value()]), &[0]);
+        check(List(vec![Chars("a, b")]), &[0]);
+        check(List(vec![Chars(","), Chars(";")]), &[1]);
+        check(List(vec![Chars(","), List(vec![key("a")])]), &[1]);
+        // Entries without a key group.
+        check(List(vec![Wrapper(vec![])]), &[0]);
+        check(List(vec![Wrapper(vec![Chars("a")])]), &[0]);
+        check(List(vec![Wrapper(vec![List(vec![Chars("a")])])]), &[0]);
+        check(List(vec![Wrapper(vec![Chars(" "), key("a")])]), &[0]);
+        // Entries without a value where one is expected.
+        check(List(vec![Wrapper(vec![key("a"), Chars("=")])]), &[0]);
+        check(List(vec![Wrapper(vec![key("a"), Chars("="), Chars("1")])]), &[0, 2]);
+        check(List(vec![Wrapper(vec![key("a"), Chars("="), call()])]), &[0, 2]);
+        check(List(vec![Wrapper(vec![key("a"), key("b"), value()])]), &[0, 1]);
+    }
+
+    #[test]
+    fn a_value_node_records_one_argument() {
+        let parsed = kv("[a=1]");
+        let value = list_of(&parsed).entry(0).unwrap().value().unwrap().node();
+        for n_arguments in [0, 2] {
+            let output = restaged(&parsed, |node, cx| match node.name() {
+                Some("") => {
+                    let spec = value.arguments().unwrap().get(0).unwrap().spec.clone();
+                    let arguments = (0..n_arguments)
+                        .map(|_| RestagedArgument::absent(spec.clone()))
+                        .collect();
+                    let value = cx
+                        .restage_invocation::<Never>(node, arguments, vec![], ())
+                        .unwrap();
+                    Restage::Emit(vec![value])
+                }
+                _ => Restage::Descend(()),
+            });
+            let list = output.root().child(0).unwrap().child(0).unwrap();
+            let node = list.child(0).unwrap().child(2).unwrap();
+            assert_eq!(parsed_keyvals(list).unwrap_err(), unexpected(node));
+        }
+    }
+
+    #[test]
+    fn keyvals_argument_reports_designated_content_of_another_form() {
+        // The content is empty or several nodes, directly in the region.
+        let parsed = kv("[a,b]");
+        for count in [0, 2] {
+            let output = restaged(&parsed, |node, cx| match node.name() {
+                Some("kv") => {
+                    let content = (0..count).map(|_| stage_chars(cx, node, "x")).collect();
+                    let argument = cx
+                        .restage_argument_with_content::<Never>(
+                            node, 0, content, (),
+                        )
+                        .unwrap();
+                    let call = cx
+                        .restage_invocation::<Never>(
+                            node, vec![argument], vec![], (),
+                        )
+                        .unwrap();
+                    Restage::Emit(vec![call])
+                }
+                _ => Restage::Descend(()),
+            });
+            let call = output.root().child(0).unwrap();
+            let expected = call.child(0).unwrap_or(call);
+            assert_eq!(keyvals_argument(call, 0).unwrap_err(), unexpected(expected));
+        }
     }
 }

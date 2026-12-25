@@ -223,8 +223,8 @@ pub trait CallableSpec<L: Lang>: fmt::Debug + Send + Sync + Any + SerializableOb
     /// stored by the spec type. Reading it through the `Arc<dyn CallableSpec<L>>` a
     /// node holds needs no downcast to the concrete spec type.
     ///
-    /// The default is `None`. A spec type that records a stamp — every shipped spec
-    /// type does, through its `with_provenance` builder — returns it from here. This is
+    /// The default is `None`. A spec type that records a stamp — the shipped spec types
+    /// with a `with_provenance` builder do — returns it from here. This is
     /// a reading accessor only: serialization by identity reads the stamp inside the
     /// type's own [`SerializableObject`] implementation.
     fn provenance(&self) -> Option<&SpecProvenance<L>> {
@@ -535,9 +535,12 @@ impl<L: Lang> fmt::Debug for StdCallableSpec<L> {
 ///
 /// **It cannot be invoked.** No name in the document stands for this spec, so do not
 /// store it in a [`Package`](crate::core::specs::Package) or another provider. If a name
-/// does resolve to it, the parse stops with an
+/// does resolve to it, invoking that name stops the parse with an
 /// [`ImplementationError`](crate::core::constructs::ImplementationError) under every
-/// recovery policy.
+/// recovery policy. Where the name stands alone as the argument of another callable, the
+/// usual error for a callable without its arguments
+/// ([`ExpressionCallableRequiresContent`](crate::core::constructs::ExpressionCallableRequiresContent))
+/// can be reported instead.
 ///
 /// **Serialization.** The type does not support serialization: writing it, or a tree with
 /// a node that has it, reports

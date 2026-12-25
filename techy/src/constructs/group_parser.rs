@@ -83,8 +83,9 @@ use super::ImplementationErrorKind;
 /// A group opens with the opening delimiter of a [`GroupRule`] and must be closed with the
 /// closing delimiter of the same rule, as in `{a b}` for the rule `{`…`}`.
 ///
-/// Reported by [`GroupParser`] in two cases, which [`found`](UnclosedGroup::found) tells
-/// apart:
+/// Reported by [`GroupParser`], and by
+/// [`KeyValsArgumentParser`](super::KeyValsArgumentParser) for the delimiters of its list,
+/// in two cases, which [`found`](UnclosedGroup::found) tells apart:
 ///
 /// - [`EndOfInput`](UnclosedGroupFound::EndOfInput): The input ends inside the group. The
 ///   span of the diagnostic is the opening delimiter of the group.
@@ -110,7 +111,7 @@ pub struct UnclosedGroup {
     pub found: UnclosedGroupFound,
 }
 
-/// What the [`GroupParser`] found in place of the closing delimiter of a group, in an
+/// What stands in place of the closing delimiter of a group, in an
 /// [`UnclosedGroup`] error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ToDiagnosticValue)]
 #[non_exhaustive]

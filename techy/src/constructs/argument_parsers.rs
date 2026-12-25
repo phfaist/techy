@@ -116,15 +116,18 @@ use super::{
 /// The error that is reported when a mandatory argument of a callable is missing (id
 /// `core.arguments.missing-mandatory-argument`).
 ///
-/// Reported by [`GroupArgumentParser`] and
-/// [`CharsGroupArgumentParser`](super::CharsGroupArgumentParser) when no group of the
+/// Reported by [`GroupArgumentParser`],
+/// [`CharsGroupArgumentParser`](super::CharsGroupArgumentParser) and
+/// [`KeyValsArgumentParser`](super::KeyValsArgumentParser) when no group of the
 /// accepted form opens at the position of the argument, and the parser has no
 /// single-expression fallback or the fallback finds no expression either.
 ///
-/// Whitespace and comments before the argument are skipped, except by a
-/// [`GroupArgumentParser`] configured with
-/// [`require_adjacent`](GroupArgumentParser::require_adjacent). For such a parser,
-/// whitespace or a comment before the argument means that the argument is missing.
+/// Whitespace and comments before the argument are skipped, except by a parser that is
+/// configured to require an adjacent argument
+/// ([`GroupArgumentParser::require_adjacent`],
+/// [`KeyValsArgumentParser::require_adjacent`](super::KeyValsArgumentParser::require_adjacent)).
+/// For such a parser, whitespace or a comment before the argument means that the argument
+/// is missing.
 ///
 /// The span of the diagnostic is the token that follows the skipped whitespace and
 /// comments, or the end of the input if nothing follows. The span is empty, at the

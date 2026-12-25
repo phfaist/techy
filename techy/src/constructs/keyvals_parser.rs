@@ -9,6 +9,7 @@
 //! groups, comments and callables, and a separator inside a group or inside the argument
 //! of a callable is content.
 //!
+//! [`keyvals_argument`](crate::extract::keyvals_argument) reads the recorded argument back.
 //! To cut content that is already parsed into keys and values, see
 //! [`parse_keyval`](crate::extract::parse_keyval) instead.
 //!
@@ -151,9 +152,10 @@ pub struct KeyNotPlainCharacters;
 /// because the author of the document or of the language probably did not intend it. The
 /// span of the diagnostic is the specials.
 ///
-/// The warning is recorded for specials at the top level of a key, or of a value that the
-/// default value parser reads without delimiters. It is not recorded for an argument that
-/// turns out to be a plain value
+/// The warning is recorded for specials at the top level of a key. In a value that the
+/// default value parser reads without delimiters, it is recorded only for specials that
+/// begin with the entry separator, because the key-value separator has no meaning there. It
+/// is not recorded for an argument that turns out to be a plain value
 /// ([`with_plain_form`](KeyValsArgumentParser::with_plain_form)), nor for specials that
 /// only the parsing state of one value declares.
 ///
@@ -209,7 +211,8 @@ pub struct KeyValsSyntax<L: Lang> {
     /// the language records it as characters, and as content of the key if the language
     /// records it as a callable.
     ///
-    /// If `false`, a key is everything between two separators.
+    /// If `false`, the whitespace and comments around a key are part of it. Whitespace and
+    /// comments alone between two entry separators are not an entry in either case.
     pub trim_key_whitespace: bool,
     /// Whether whitespace and comments may surround a value without being part of it.
     ///
@@ -292,6 +295,11 @@ pub struct StandaloneArgumentsForm<L: Lang> {
 /// [`MissingMandatoryArgument`](super::MissingMandatoryArgument), and a list without its
 /// closing delimiter as [`UnclosedGroup`].
 ///
+/// Read the argument back with
+/// [`extract::keyvals_argument`](crate::extract::keyvals_argument), which returns the
+/// entries, keys and values as a view of the tree. To split content that another parser has
+/// already read, see [`extract::parse_keyval`](crate::extract::parse_keyval).
+///
 /// # Example
 ///
 /// An optional argument `[…]` in which the key `title` has a value parser of its own:
@@ -305,6 +313,7 @@ pub struct StandaloneArgumentsForm<L: Lang> {
 /// use techy::core::token::GroupRule;
 /// use techy::core::{Language, ParsingState};
 /// use techy::error::Recovery;
+/// use techy::extract::{self, KeyValsArgument};
 /// use techy::latexlike::{
 ///     standalone_arguments_form, CallableType, GroupType, Latexlike, LatexlikeDriver,
 ///     MacroSpec,
@@ -336,15 +345,24 @@ pub struct StandaloneArgumentsForm<L: Lang> {
 ///
 /// let result = language.parse(r"\plot[title={A, B}, draft]").unwrap();
 /// let plot = result.tree.root().child(0).unwrap();
-/// let list = plot.argument_content_nodes(0).unwrap().get(0).unwrap();
-/// // The entry of `title`: the key, the separator and the value.
-/// let entry = list.child(0).unwrap();
-/// assert_eq!(entry.children().len(), 3);
-/// assert_eq!(entry.child(0).unwrap().child(0).unwrap().chars(), Some("title"));
-/// let value = entry.child(2).unwrap();
-/// let content = value.argument_content_nodes(0).unwrap();
-/// assert_eq!(content.get(0).unwrap().chars(), Some("A, B"));
+/// let Some(KeyValsArgument::List(list)) = extract::keyvals_argument(plot, 0).unwrap() else {
+///     panic!("this argument is a list")
+/// };
+/// assert_eq!(list.len(), 2);
+/// let title = list.get("title").unwrap().value().unwrap();
+/// assert_eq!(extract::content_as_chars(title.content().unwrap()).unwrap(), "A, B");
 /// ```
+///
+/// # Separators
+///
+/// Entries are separated by one character, `,` by default, and a key and its value by
+/// another, `=` by default ([`KeyValsSyntax`]). A separator counts only at the top level of
+/// the list: inside a group, or inside an argument of a callable, the character is content.
+///
+/// The character must also be an ordinary character for the parsing state. Where the state
+/// reads it as something else, for instance as the start of a comment or as a group
+/// delimiter, there is no separator. If it begins specials, the parser records the warning
+/// [`SeparatorReadAsSpecials`].
 ///
 /// # Keys
 ///
@@ -353,8 +371,8 @@ pub struct StandaloneArgumentsForm<L: Lang> {
 /// is set. Whitespace and comments at its ends are left out of it
 /// ([`KeyValsSyntax::trim_key_whitespace`]).
 /// Between two entry separators, whitespace and comments alone are not an entry, so
-/// `[a, , b,]` has two entries. Before a key-value separator they are an entry with an
-/// empty key.
+/// `[a, , b,]` has two entries. Before a key-value separator they are an entry, whose key
+/// is empty if the list trims keys.
 ///
 /// The spec for a value is looked up by the text of the key: the characters of the key,
 /// with comments and the delimiters of groups left out, so `{title}=x` has the key
@@ -371,6 +389,14 @@ pub struct StandaloneArgumentsForm<L: Lang> {
 /// [`ArgumentParser`] can read a value, another `KeyValsArgumentParser` included. To give
 /// the default value parser a parsing state of its own, use
 /// [`value_parser`](KeyValsArgumentParser::value_parser).
+///
+/// Three kinds of entry differ in the tree and for the reader:
+///
+/// - A bare key (`draft`) has no value.
+/// - A value with nothing in it (`draft=`), read by the default value parser, is provided,
+///   with empty content.
+/// - A value whose own parser reports the argument as absent, for instance the parser of an
+///   optional `[…]` that is not there, is recorded as an absent argument.
 ///
 /// The parser of a value does not know the separators of the list. One that also accepts a
 /// single expression, as [`GroupArgumentParser::new`](super::GroupArgumentParser::new) does
@@ -529,6 +555,7 @@ impl<L: LangHasGroups> KeyValsArgumentParser<L> {
     ///
     /// The argument's content tells the two forms apart: it is the group node of the list
     /// for a list, and the nodes inside a group for a plain value.
+    /// [`extract::keyvals_argument`](crate::extract::keyvals_argument) makes this distinction.
     pub fn with_plain_form(mut self, unwrap_lone_group: Option<L::GroupTypeId>) -> Self {
         self.plain_form = Some(PlainForm { unwrap_lone_group });
         self

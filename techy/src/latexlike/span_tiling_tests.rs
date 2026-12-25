@@ -28,6 +28,7 @@ use crate::constructs::{
 };
 use crate::engine::{ParseResult, ParserSession};
 use crate::error::{DiagnosticInfo, ParseError, Recovery};
+use crate::extract::{content_as_chars, keyvals_argument, KeyValsArgument};
 use crate::node::{NodeKind, NodeRef};
 use crate::recompose::TreeRecomposer;
 use crate::scopes::Package;
@@ -454,4 +455,15 @@ fn a_keyvals_list_across_seams_is_reemitted_as_stored() {
     let diagnostic = result.diagnostics.iter().next().expect("the diagnostic");
     assert!(diagnostic.data().is::<UnexpectedContentAfterValue>());
     assert_eq!(diagnostic.span().content(), "!");
+
+    // The reader goes by the recorded text and structure, not by the spans.
+    let Ok(Some(KeyValsArgument::List(list))) = keyvals_argument(kv, 0) else {
+        panic!("the argument reads as a list")
+    };
+    assert_eq!(list.len(), 2);
+    for (key, content) in [("key", "a b"), ("z", "q")] {
+        let value = list.get(key).and_then(|entry| entry.value()).expect("the value");
+        let nodes = value.content().expect("the value is provided");
+        assert_eq!(content_as_chars(nodes).as_deref(), Ok(content), "{key}");
+    }
 }
