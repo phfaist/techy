@@ -432,6 +432,76 @@ fn provenance_chains_are_source_references_and_identity_survives() {
     assert!(c_back.provenance_chain().last().unwrap().is_primary());
 }
 
+/// The entries of the named table in a segment's serialized form, mutably.
+fn table_entries_mut<'a>(segment: &'a mut SerialValue, table: &str) -> &'a mut Vec<SerialValue> {
+    let SerialValue::List(tables) = entry_field_mut(segment, &["tables"]) else { panic!() };
+    let part = tables
+        .iter_mut()
+        .find(|part| matches!(part, SerialValue::Map(fields) if fields.iter().any(|(k, v)| k == "name" && matches!(v, SerialValue::Str(name) if name == table))))
+        .unwrap();
+    let SerialValue::List(entries) = entry_field_mut(part, &["entries"]) else { panic!() };
+    entries
+}
+
+/// The serialized form of a segment whose sources table is a primary source followed by
+/// `length` resolved sources, each triggered in the source before it.
+fn segment_with_provenance_chain(length: usize) -> SerialValue {
+    let a = arc_source("ab", "a.tex");
+    let b = Arc::new(Source::resolved("ab", "b", SourceSpan::new(&a, 0..2)));
+    let mut writer = SerdeSession::<ToyLang>::new();
+    writer.intern_source(&b).unwrap();
+    let sources = writer.standard_tables().unwrap().sources.id();
+    let mut value = writer.take_segment().to_serial_value();
+    let entries = table_entries_mut(&mut value, "sources");
+    let mut entry = entries[1].clone();
+    for _ in 1..length {
+        let index = u32::try_from(entries.len() - 1).unwrap();
+        *entry_field_mut(&mut entry, &["provenance", "resolved", "triggered_at", "source"]) =
+            SerialValue::Index { table: sources, index };
+        entries.push(entry.clone());
+    }
+    value
+}
+
+#[test]
+fn a_long_provenance_chain_does_not_exhaust_the_stack() {
+    // Each source follows the source that triggered it, so that no read is nested in
+    // another and the descent guard does not act. The chain is then released in one go:
+    // when its last holder is dropped, or when a later entry makes the read fail.
+    //
+    // The chain is read and released in a thread whose stack size is set here, so that the
+    // test does not depend on the stack that the test harness gives its threads. A release
+    // that nests once per source overflows this stack long before this length, in an
+    // optimized build as well.
+    const LENGTH: usize = 50_000;
+    const STACK_SIZE: usize = 256 * 1024;
+    let read_and_release = || {
+        let mut value = segment_with_provenance_chain(LENGTH);
+
+        let mut reader = SerdeSession::<ToyLang>::new();
+        reader.push_segment(Segment::from_serial_value(&value).unwrap()).unwrap();
+        let sources = reader.standard_tables().unwrap().sources;
+        let last = reader.source(sources.position(u32::try_from(LENGTH).unwrap())).unwrap();
+        assert_eq!(last.including_sources().count(), LENGTH + 1);
+        drop(last);
+        // The session is the last holder of the chain.
+        drop(reader);
+
+        // The last entry is malformed: the sources read before it are released again.
+        let entries = table_entries_mut(&mut value, "sources");
+        *entry_field_mut(entries.last_mut().unwrap(), &["provenance", "resolved", "triggered_at", "end"]) =
+            SerialValue::Int(99);
+        let mut reader = SerdeSession::<ToyLang>::new();
+        let error = reader.push_segment(Segment::from_serial_value(&value).unwrap()).unwrap_err();
+        assert!(matches!(innermost(&error), DeserializeError::SpanOutOfBounds { end: 99, .. }), "{error}");
+        // The session is left as it was.
+        reader.push_segment(Segment::from_serial_value(&segment_with_provenance_chain(1)).unwrap()).unwrap();
+        let sources = reader.standard_tables().unwrap().sources;
+        assert_eq!(reader.source(sources.position(1)).unwrap().including_sources().count(), 2);
+    };
+    std::thread::Builder::new().stack_size(STACK_SIZE).spawn(read_and_release).unwrap().join().unwrap();
+}
+
 #[test]
 fn a_referenced_source_round_trips_through_a_supplier_with_a_digest() {
     let text = "Referenced \u{e9} text.";
