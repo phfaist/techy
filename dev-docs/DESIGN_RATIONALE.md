@@ -6563,10 +6563,11 @@ class of the list's group tells the two forms apart.
   callable appears only where an argument spec really ran: a plain comma list holds none,
   while a value keeps the full argument record (spec, content designation, ext). A bare key
   has no value node; `key=` has one with empty content.
-- **A value parser that reports the argument as absent** gives a provided argument with
-  empty content: an absent argument has no region, and the separator must stand in one. The
-  tree does not tell this case from an empty value. (Taken as the most direct reading of the
-  shape; not ruled on by the user.)
+- **A value is provided wherever the key-value separator stands** (user). The record of a
+  list does not know what the parser of a value takes for a provided argument: for the list,
+  the separator says that a value was given. A value parser that reports the argument as
+  absent therefore gives a provided argument with empty content, and the separator stands in
+  its region as for every other value. The tree does not tell this case from an empty value.
 - **The reader** returns a borrowed view (entries, key nodes, key text, the value's
   record). `KeyVals` owns a copied tree, and consumers of a parsed list need the document's
   own nodes; `KeyVals` stays the result of the readers that build trees

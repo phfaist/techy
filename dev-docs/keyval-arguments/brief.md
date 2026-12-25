@@ -1020,7 +1020,8 @@ Philippe has not decided these. Each is the choice this brief makes.
    whitespace of a default plain value stays inside the value node. [changed by the owner's ruling on the tree shape]
 10. **`[=v]`** makes an entry with an empty key.
 11. **A value parser that reports absent** gives a value node whose argument is provided, with
-    empty content: the separator needs a region. Philippe has not decided this.
+    empty content: the separator needs a region. Ruled so: for the list, the key-value
+    separator means that the value is given (section 13, point 4).
     [changed by the owner's ruling on the tree shape]
 12. **The unknown-key spec defaults** to the default value parser with no delta.
 13. **The claimed-separator warning** looks at the first character of a specials token
@@ -1108,5 +1109,6 @@ Philippe has ruled on all four points. The register states points 1 to 3 in
    - The reader reads recorded data only and reports what does not fit (section 5).
    - *Rejected:* a class of its own for the list group; the other alternatives stand in
      [§dd-dr:keyvals-tree-shape].
-   - *Not covered by the ruling:* how a value is recorded whose parser reports it as absent
-     (section 11, point 11).
+   - *Ruled afterwards:* a value whose parser reports it as absent is recorded as provided,
+     with empty content. The list's record does not know what the value's parser takes for
+     provided, and for a list the key-value separator means that the value is given.
