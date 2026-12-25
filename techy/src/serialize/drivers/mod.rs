@@ -80,6 +80,9 @@ pub(crate) const PARSE_RESULT_IDENTIFIER: &str = "core.parse-result";
 pub(crate) const SPEC_IDENTITY_IDENTIFIER: &str = "core.provider-spec-identity";
 /// The identifier of a specs table entry holding an error spec's self-contained form.
 pub(crate) const ERROR_SPEC_IDENTIFIER: &str = "core.error-spec";
+/// The identifier of a specs table entry holding the spec of arguments on their own (its
+/// owner's position plus the owner's value for each argument spec).
+pub(crate) const STANDALONE_ARGUMENTS_SPEC_IDENTIFIER: &str = "core.standalone-arguments-spec";
 /// The identifier of a providers table entry holding a package (by name).
 pub(crate) const PACKAGE_IDENTIFIER: &str = "core.package";
 /// The identifier of a providers table entry holding a scope (in full).

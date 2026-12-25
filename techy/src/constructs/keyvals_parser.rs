@@ -72,6 +72,11 @@ use crate::node::{
     ArgumentExt, BuildId, CallableData, ChildRegion, ContentNodes, GroupData, NodeKind,
     ParsedArgument, ParsedArguments, ParsedSlots, StagedNodeView,
 };
+use crate::serialize::wire::{FromSerialValue, ToSerialValue};
+use crate::serialize::{
+    DeserializeContext, DeserializeError, SerialValue, SerialValueError, SerializableLang,
+    SerializeContext, SerializeError,
+};
 use crate::source::{SourceSpan, TextContent};
 use crate::spec::{
     ArgumentParser, ArgumentSpec, CallableSpec, ParsedArgumentNodes, StandaloneArgumentsSpec,
@@ -751,6 +756,277 @@ where
     /// delimiters.
     fn can_match_empty(&self) -> bool {
         self.optional
+    }
+
+    /// Identifies the argument spec of a value: by its key
+    /// ([`with_key`](KeyValsArgumentParser::with_key)), or as the one for every other key
+    /// ([`with_unknown_key_value`](KeyValsArgumentParser::with_unknown_key_value)). Failing
+    /// that, asks the parsers of these argument specs, which finds the argument specs of a
+    /// list that is itself a value.
+    ///
+    /// # Errors
+    ///
+    /// The errors of the parsers; and [`SerialValueError::NestingTooDeep`], as
+    /// [`SerializeError::Value`], if the search comes to more lists inside one another than
+    /// a serialized value can have levels ([`SerialValue::MAX_NESTING_DEPTH`]). The parsers
+    /// are searched in the order of their keys, each to its end, and the first match counts.
+    /// The error therefore also occurs for an argument spec in a list that is not nested so
+    /// deeply, if a key before it leads to lists that are.
+    fn serialize_nested_argument_spec(
+        &self,
+        argument_spec: &Arc<ArgumentSpec<L>>,
+        cx: &mut SerializeContext<'_, L>,
+    ) -> Result<Option<SerialValue>, SerializeError>
+    where
+        L: SerializableLang,
+    {
+        if let Some((slot, _)) = self.value_specs().find(|(_, spec)| Arc::ptr_eq(spec, argument_spec)) {
+            return Ok(Some(WireKeyValsArgumentSpec::Slot(slot.to_wire()).to_serial_value()?));
+        }
+        if !NestedSpecSearch::with(cx, |search| search.enter(self, argument_spec))? {
+            return Ok(None);
+        }
+        let found = self.search_value_parsers(argument_spec, cx);
+        NestedSpecSearch::with(cx, NestedSpecSearch::leave);
+        found
+    }
+
+    /// Returns the argument spec that this parser holds for the serialized key, or the one
+    /// that the parser of this argument spec returns.
+    ///
+    /// # Errors
+    ///
+    /// [`DeserializeError::Value`] for a value of the wrong form;
+    /// [`DeserializeError::UnresolvedArgumentSpec`] for a key that has no argument spec of
+    /// its own in this parser; the errors of the parser of a value.
+    fn deserialize_nested_argument_spec(
+        &self,
+        value: &SerialValue,
+        cx: &mut DeserializeContext<'_, L>,
+    ) -> Result<Arc<ArgumentSpec<L>>, DeserializeError>
+    where
+        L: SerializableLang,
+    {
+        match WireKeyValsArgumentSpec::from_serial_value(value)? {
+            WireKeyValsArgumentSpec::Slot(slot) => self.value_spec_at(&slot).cloned(),
+            // The recursion ends: `nested` is a proper part of `value`.
+            WireKeyValsArgumentSpec::Nested(WireNestedInKeyVals { slot, nested }) => {
+                self.value_spec_at(&slot)?.parser.deserialize_nested_argument_spec(&nested, cx)
+            }
+        }
+    }
+}
+
+// --- the references to the value specs in serialized data ---------------------------------
+
+// The serialized forms stand here, beside the parser that writes and reads them: for the
+// serializer and for the owner, they are opaque values ([§dd-dr:standalone-arguments]).
+
+/// The form in which a key-value list identifies an argument spec: the slot of a value
+/// spec, or the slot with the value of the parser of that value spec.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WireKeyValsArgumentSpec {
+    /// The value spec of this slot: the slot alone.
+    Slot(WireKeyValsSlot),
+    /// An argument spec of the parser of a value spec.
+    Nested(WireNestedInKeyVals),
+}
+
+/// Which value spec of a key-value list.
+#[derive(Debug, Clone, PartialEq, Eq, ToSerialValue, FromSerialValue)]
+enum WireKeyValsSlot {
+    /// The one of this key.
+    #[serial(name = "key")]
+    Key(String),
+    /// The one of every key without a spec of its own.
+    #[serial(name = "unknown")]
+    Unknown,
+}
+
+/// An argument spec that the parser of the value spec at `slot` identifies.
+#[derive(Debug, Clone, PartialEq, Eq, ToSerialValue, FromSerialValue)]
+struct WireNestedInKeyVals {
+    /// The slot of the value spec.
+    #[serial(name = "slot")]
+    slot: WireKeyValsSlot,
+    /// The parser's own form. Not an `Option`: a parser may write a null.
+    #[serial(name = "nested")]
+    nested: SerialValue,
+}
+
+impl ToSerialValue for WireKeyValsArgumentSpec {
+    fn to_serial_value(&self) -> Result<SerialValue, SerialValueError> {
+        match self {
+            WireKeyValsArgumentSpec::Slot(slot) => slot.to_serial_value(),
+            WireKeyValsArgumentSpec::Nested(nested) => nested.to_serial_value(),
+        }
+    }
+}
+
+impl FromSerialValue for WireKeyValsArgumentSpec {
+    fn from_serial_value(value: &SerialValue) -> Result<Self, SerialValueError> {
+        match value {
+            // The key names of the two forms are disjoint.
+            SerialValue::Map(entries) if entries.iter().any(|(key, _)| key == "slot" || key == "nested") => {
+                WireNestedInKeyVals::from_serial_value(value).map(WireKeyValsArgumentSpec::Nested)
+            }
+            _ => WireKeyValsSlot::from_serial_value(value).map(WireKeyValsArgumentSpec::Slot),
+        }
+    }
+}
+
+/// Which value spec of a list: the one of a key, or the one of the unknown keys.
+#[derive(Clone, Copy)]
+enum ValueSlot<'p> {
+    Key(&'p str),
+    Unknown,
+}
+
+impl ValueSlot<'_> {
+    fn to_wire(self) -> WireKeyValsSlot {
+        match self {
+            ValueSlot::Key(key) => WireKeyValsSlot::Key(key.into()),
+            ValueSlot::Unknown => WireKeyValsSlot::Unknown,
+        }
+    }
+}
+
+impl<L: Lang> KeyValsArgumentParser<L> {
+    /// Every value spec with its slot: the keys in order, then the one of the unknown keys.
+    fn value_specs(&self) -> impl Iterator<Item = (ValueSlot<'_>, &Arc<ArgumentSpec<L>>)> {
+        self.keys
+            .iter()
+            .map(|(key, spec)| (ValueSlot::Key(key), spec))
+            .chain([(ValueSlot::Unknown, &self.unknown_key_value)])
+    }
+
+    fn value_spec_at(&self, slot: &WireKeyValsSlot) -> Result<&Arc<ArgumentSpec<L>>, DeserializeError> {
+        match slot {
+            WireKeyValsSlot::Unknown => Ok(&self.unknown_key_value),
+            WireKeyValsSlot::Key(key) => {
+                self.keys.get(key.as_str()).ok_or_else(|| DeserializeError::UnresolvedArgumentSpec {
+                    detail: format!("Missing argument spec for key ‘{key}’ of a key-value list"),
+                })
+            }
+        }
+    }
+
+    /// Asks the parser of each value spec that the search has not asked before for
+    /// `argument_spec`.
+    fn search_value_parsers(
+        &self,
+        argument_spec: &Arc<ArgumentSpec<L>>,
+        cx: &mut SerializeContext<'_, L>,
+    ) -> Result<Option<SerialValue>, SerializeError>
+    where
+        L: SerializableLang,
+    {
+        for (slot, spec) in self.value_specs() {
+            if !NestedSpecSearch::with(cx, |search| search.ask(spec, argument_spec)) {
+                continue;
+            }
+            if let Some(nested) = spec.parser.serialize_nested_argument_spec(argument_spec, cx)? {
+                let nested = WireNestedInKeyVals { slot: slot.to_wire(), nested };
+                return Ok(Some(WireKeyValsArgumentSpec::Nested(nested).to_serial_value()?));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// The search for an argument spec through lists that are values of lists, while it runs.
+///
+/// A list can reach itself again through a custom parser that delegates to it. The search
+/// therefore passes over a list that it is inside of, and asks the parser of each value spec
+/// once. It also bounds the number of lists that it is inside of: every one is a level of the
+/// serialized value, whose nesting is limited, and a custom parser could create a new list at
+/// every level.
+struct NestedSpecSearch<L: Lang> {
+    /// The lists that the search is inside of, and the argument spec that each is searched
+    /// for, by address. The callers borrow them, so no other object has these addresses. A
+    /// list that the search has left is not recorded: it may be dropped (a custom parser can
+    /// create one for a single call), and another list may then have its address.
+    open: Vec<(usize, usize)>,
+    /// The value specs whose parsers were asked, and the argument spec that each was asked
+    /// for: by address, with the `Arc`s, so that the addresses stay theirs.
+    asked: BTreeMap<(usize, usize), AskedSpec<L>>,
+}
+
+/// A value spec whose parser was asked, and the argument spec that it was asked for.
+type AskedSpec<L> = (Arc<ArgumentSpec<L>>, Arc<ArgumentSpec<L>>);
+
+/// The search as user data of a session.
+// The parsers call one another through a public method, so the record travels with the
+// session of `cx`, as user data of a type that no other code can name: the serializer itself
+// knows nothing of this search ([§dd-dr:standalone-arguments]).
+struct RunningSearch<L: Lang>(Arc<NestedSpecSearch<L>>);
+
+impl<L: SerializableLang> NestedSpecSearch<L> {
+    /// Calls `f` with the running search, or with a new one if none is running.
+    fn with<R>(cx: &mut SerializeContext<'_, L>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let running = cx.user_data::<RunningSearch<L>>().map(|running| Arc::clone(&running.0));
+        let mut search = running.unwrap_or_default();
+        // The session lets go of the record first, so that `make_mut` has nothing to copy.
+        cx.session_mut().set_user_data(RunningSearch::<L>(Arc::default()));
+        let result = f(Arc::make_mut(&mut search));
+        cx.session_mut().set_user_data(RunningSearch(search));
+        result
+    }
+
+    /// Enters `list`, or returns `false` if the search is inside of it already.
+    fn enter(
+        &mut self,
+        list: &KeyValsArgumentParser<L>,
+        argument_spec: &Arc<ArgumentSpec<L>>,
+    ) -> Result<bool, SerialValueError> {
+        let visit = (core::ptr::from_ref(list).cast::<()>() as usize, spec_address(argument_spec));
+        if self.open.contains(&visit) {
+            return Ok(false);
+        }
+        if self.open.len() >= SerialValue::MAX_NESTING_DEPTH {
+            return Err(SerialValueError::NestingTooDeep { limit: SerialValue::MAX_NESTING_DEPTH });
+        }
+        self.open.push(visit);
+        Ok(true)
+    }
+
+    /// Leaves the innermost list. The search ends with the outermost one, and the next search
+    /// begins with an empty record.
+    fn leave(&mut self) {
+        self.open.pop();
+        if self.open.is_empty() {
+            self.asked.clear();
+        }
+    }
+
+    /// Records that the parser of `value_spec` is asked for `argument_spec`, or returns
+    /// `false` if it was asked before.
+    fn ask(&mut self, value_spec: &Arc<ArgumentSpec<L>>, argument_spec: &Arc<ArgumentSpec<L>>) -> bool {
+        match self.asked.entry((spec_address(value_spec), spec_address(argument_spec))) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(entry) => {
+                entry.insert((Arc::clone(value_spec), Arc::clone(argument_spec)));
+                true
+            }
+        }
+    }
+}
+
+fn spec_address<L: Lang>(spec: &Arc<ArgumentSpec<L>>) -> usize {
+    Arc::as_ptr(spec).cast::<()>() as usize
+}
+
+// Manual impls: a derive would add bounds on `L`.
+
+impl<L: Lang> Default for NestedSpecSearch<L> {
+    fn default() -> Self {
+        NestedSpecSearch { open: Vec::new(), asked: BTreeMap::new() }
+    }
+}
+
+impl<L: Lang> Clone for NestedSpecSearch<L> {
+    fn clone(&self) -> Self {
+        NestedSpecSearch { open: self.open.clone(), asked: self.asked.clone() }
     }
 }
 

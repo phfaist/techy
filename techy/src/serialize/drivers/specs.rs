@@ -2,8 +2,8 @@
 //!
 //! Here are the [`SerializableObject`] and [`DeserializableObject`] impls of
 //! [`Package`], [`Scope`], [`FallbackProvider`], [`ErrorCallableSpec`],
-//! [`SpecProvenance`], and [`StdCallableSpec`]; the reading environment's provider
-//! directory [`KnownProviders`] with its [`ProviderRecipe`]s; and
+//! [`SpecProvenance`], [`StdCallableSpec`], and [`StandaloneArgumentsSpec`]; the reading
+//! environment's provider directory [`KnownProviders`] with its [`ProviderRecipe`]s; and
 //! [`register_core_readers`], which registers the readers of all of the above.
 //!
 //! # Identity and self-contained forms
@@ -22,6 +22,11 @@
 //! definition's spec as a position in the specs table — where that spec is in turn
 //! whatever it is, an identity or a self-contained entry. Fallback providers are written
 //! the same way. The error spec is plain data.
+//!
+//! A [`StandaloneArgumentsSpec`] is created during the parse, so no package holds it. It is
+//! written through its owner, a spec that has a serialized form of its own: a reference to
+//! the owner's entry plus, for each argument spec, the value by which the owner finds that
+//! argument spec again.
 //!
 //! Every read validates its input and names what is missing
 //! ([`DeserializeError::MissingProvider`], [`DeserializeError::MissingDefinition`]).
@@ -50,13 +55,13 @@ use super::super::object::{
 use super::super::value::{SerialEntry, SerialValue};
 use super::super::wire::specs::{
     WireDefinition, WireDefinitionKey, WireErrorSpec, WireFallback, WireFallbackProvider,
-    WirePackage, WireScope, WireSpecIdentity,
+    WirePackage, WireScope, WireSpecIdentity, WireStandaloneArgumentsSpec,
 };
 use super::super::wire::{FromSerialValue, ToSerialValue};
 use super::standard::{ProviderSerdeDriver, SpecSerdeDriver, StandardTableInterning, StandardTableReading};
 use super::{
     ERROR_SPEC_IDENTIFIER, FALLBACK_PROVIDER_IDENTIFIER, PACKAGE_IDENTIFIER, PROVIDERS_TABLE,
-    SCOPE_IDENTIFIER, SPECS_TABLE, SPEC_IDENTITY_IDENTIFIER,
+    SCOPE_IDENTIFIER, SPECS_TABLE, SPEC_IDENTITY_IDENTIFIER, STANDALONE_ARGUMENTS_SPEC_IDENTIFIER,
 };
 
 // --- the reading environment: KnownProviders ------------------------------------------
@@ -249,7 +254,8 @@ impl<L: Lang> fmt::Debug for KnownProviders<L> {
 /// specs and providers tables, which are found by name.
 ///
 /// The readers registered are those of the identity form of stamped specs
-/// ([`SpecProvenance`]), the error spec, packages (by name, resolved through
+/// ([`SpecProvenance`]), the error spec, the spec of arguments on their own
+/// ([`StandaloneArgumentsSpec`]), packages (by name, resolved through
 /// [`KnownProviders`]), scopes, and fallback providers.
 ///
 /// Call this once per reading session. A language's own `serialize::register` helper
@@ -269,6 +275,9 @@ pub fn register_core_readers<L: SerializableLang>(session: &mut SerdeSession<L>)
     let (specs, providers) = spec_and_provider_tables(session)?;
     specs.register_type::<SpecProvenance<L>>(session, SPEC_IDENTITY_IDENTIFIER, |spec| spec)?;
     specs.register_type::<ErrorCallableSpec>(session, ERROR_SPEC_IDENTIFIER, |spec| {
+        Arc::new(spec) as Arc<dyn CallableSpec<L>>
+    })?;
+    specs.register_type::<StandaloneArgumentsSpec<L>>(session, STANDALONE_ARGUMENTS_SPEC_IDENTIFIER, |spec| {
         Arc::new(spec) as Arc<dyn CallableSpec<L>>
     })?;
     providers.register_type::<Package<L>>(session, PACKAGE_IDENTIFIER, |provider| provider)?;
@@ -416,10 +425,61 @@ impl<L: Lang> SerializableObject<L> for StdCallableSpec<L> {
     }
 }
 
-/// No serialized form: writing the spec is [`SerializeError::Unsupported`].
-// Not `MissingProvenance`: no stamp could be set, since no provider defines this spec. The
-// serialized form through the owner is the open part of [§dd-dr:standalone-arguments].
-impl<L: Lang> SerializableObject<L> for StandaloneArgumentsSpec<L> {}
+// --- StandaloneArgumentsSpec: through its owner ------------------------------------------
+
+/// Through the owner: `{owner, arguments: […]}`, the owner interned into the specs table,
+/// and one value per argument spec, which the owner writes
+/// ([`CallableSpec::serialize_owned_argument_spec`]).
+// [§dd-dr:standalone-arguments]: the argument specs hold parsers and have no form of their
+// own, so they travel as identities that the owner resolves to the live instances.
+impl<L: Lang> SerializableObject<L> for StandaloneArgumentsSpec<L> {
+    /// # Errors
+    ///
+    /// [`SerializeError::MissingArgumentsOwner`] when the spec has no owner; the errors of
+    /// interning the owner; the owner's error for an argument spec that it cannot identify
+    /// (by default [`SerializeError::UnidentifiedArgumentSpec`]).
+    fn serialize_object(&self, cx: &mut SerializeContext<'_, L>) -> Result<SerialEntry, SerializeError>
+    where
+        L: SerializableLang,
+    {
+        let owner = self.owner().ok_or(SerializeError::MissingArgumentsOwner)?;
+        let wire = WireStandaloneArgumentsSpec {
+            owner: cx.intern_spec(owner)?,
+            arguments: self
+                .arguments()
+                .iter()
+                .map(|argument_spec| owner.serialize_owned_argument_spec(argument_spec, cx))
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        Ok(SerialEntry { identifier: STANDALONE_ARGUMENTS_SPEC_IDENTIFIER.into(), data: wire.to_serial_value()? })
+    }
+}
+
+/// Rebuilt from the owner at the entry's position and the argument specs that this owner
+/// returns ([`CallableSpec::deserialize_owned_argument_spec`]).
+impl<L: SerializableLang> DeserializableObject<L> for StandaloneArgumentsSpec<L> {
+    type Output = StandaloneArgumentsSpec<L>;
+
+    /// # Errors
+    ///
+    /// A malformed value ([`DeserializeError::Value`]); the errors of reading the owner,
+    /// [`DeserializeError::ReferenceCycle`] for an owner that refers back to this entry
+    /// included; the owner's error for a value that it cannot resolve (by default
+    /// [`DeserializeError::UnresolvedArgumentSpec`]).
+    fn deserialize_object(
+        value: &SerialValue,
+        cx: &mut DeserializeContext<'_, L>,
+    ) -> Result<Self::Output, DeserializeError> {
+        let wire = WireStandaloneArgumentsSpec::from_serial_value(value)?;
+        let owner = cx.spec(wire.owner)?;
+        let arguments = wire
+            .arguments
+            .iter()
+            .map(|value| owner.deserialize_owned_argument_spec(value, cx))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(StandaloneArgumentsSpec::new(Some(owner), arguments))
+    }
+}
 
 // --- ErrorCallableSpec: self-contained ---------------------------------------------------
 

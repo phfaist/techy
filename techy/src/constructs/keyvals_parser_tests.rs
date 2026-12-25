@@ -20,7 +20,7 @@ use crate::latexlike::{
 use crate::node::{BuildId, ContentNodes, NodeKind, NodeRef};
 use crate::recompose::TreeRecomposer;
 use crate::scopes::{Package, ScopeOp};
-use crate::serialize::{SerdeSession, SerializableObject, SerializeError, TreeSerialization};
+use crate::serialize::SerializableObject;
 use crate::source::{Source, SourceSpan, TextContent};
 use crate::spec::{
     ArgumentParser, ArgumentSpec, CallableSpec, ParsedArgumentNodes, StandaloneArgumentsSpec,
@@ -1147,35 +1147,6 @@ fn value_nodes_name_the_owner_and_share_one_spec_per_value_spec() {
         assert!(Arc::ptr_eq(owner, &kv));
         assert_eq!(value.callable_type(), Some(CallableType::Specials));
     }
-}
-
-#[test]
-fn writing_a_tree_with_values_is_a_typed_error() {
-    // `\kv` is stamped, so that it can be written itself.
-    let package = Package::new_shared("test", |package| {
-        let provenance = package.provenance_for(CallableType::Macro, "kv").unwrap();
-        let kv = MacroSpec::new(vec![spec(list())]).with_provenance(provenance);
-        package.insert(CallableType::Macro, "kv", Arc::new(kv));
-    });
-    let language = Language::new(
-        LatexlikeDriver::new(Recovery::Strict),
-        ParsingState::lang_initial_with_packages([package]).expect("seed state"),
-    );
-    let write = |input: &str| {
-        let result = try_parse(&language, input).unwrap();
-        SerdeSession::<Latexlike>::new().serialize_tree(&result.tree).map(|_| ())
-    };
-    assert!(write(r"\kv[a, b]").is_ok(), "a list without values holds no such node");
-    fn innermost(error: &SerializeError) -> &SerializeError {
-        match error {
-            SerializeError::InTable { cause, .. } | SerializeError::InNode { cause, .. } => {
-                innermost(cause)
-            }
-            other => other,
-        }
-    }
-    let error = write(r"\kv[a=1]").unwrap_err();
-    assert!(matches!(innermost(&error), SerializeError::Unsupported), "{error}");
 }
 
 // --- specials that hide a separator ------------------------------------------------------------------

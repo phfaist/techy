@@ -92,6 +92,28 @@ pub enum SerializeError {
         /// The number of argument specs that the callable spec declares.
         count: usize,
     },
+    /// A spec of arguments on their own has no owner, so it cannot be serialized.
+    ///
+    /// A [`StandaloneArgumentsSpec`](crate::core::specs::StandaloneArgumentsSpec) is
+    /// serialized through its owner, the callable spec whose arguments were being parsed.
+    /// A parser that records arguments on their own outside any argument has to name an
+    /// owner itself, with
+    /// [`ParseContext::with_arguments_owner`](crate::core::constructs::ParseContext::with_arguments_owner).
+    MissingArgumentsOwner,
+    /// The owner of arguments on their own cannot identify one of their argument specs.
+    ///
+    /// The default implementation of
+    /// [`serialize_owned_argument_spec`](crate::core::specs::CallableSpec::serialize_owned_argument_spec)
+    /// returns this error when the argument spec is none of the argument specs that the
+    /// owner declares, and none that the parser of a declared argument identifies with
+    /// [`serialize_nested_argument_spec`](crate::core::constructs::ArgumentParser::serialize_nested_argument_spec).
+    /// An argument spec counts only if it is the same `Arc`. For instance, an argument
+    /// parser that creates its argument specs anew in every parse cannot be supported.
+    /// Override one of the two methods to serialize the argument spec.
+    UnidentifiedArgumentSpec {
+        /// The name of the argument spec, if it has one.
+        name: Option<String>,
+    },
     /// An implementation failed to serialize an object, for a reason of its own.
     ///
     /// A [`serialize_object`](crate::serialize::SerializableObject::serialize_object)
@@ -335,6 +357,19 @@ impl fmt::Display for SerializeError {
                 index.saturating_add(1),
                 count
             ),
+            SerializeError::MissingArgumentsOwner => {
+                write!(f, "Missing owner of a spec of type ‘StandaloneArgumentsSpec’")
+            }
+            SerializeError::UnidentifiedArgumentSpec { name } => {
+                match name {
+                    Some(name) => write!(f, "Unidentified argument spec ‘{name}’")?,
+                    None => f.write_str("Unidentified argument spec without a name")?,
+                }
+                f.write_str(
+                    " in standalone arguments: neither the owner nor the parsers of its \
+                     declared arguments can serialize it",
+                )
+            }
             SerializeError::Failed { detail, .. } => {
                 write!(f, "Serialization failed: {detail}")
             }
@@ -434,7 +469,9 @@ impl core::error::Error for SerializeError {
 /// - another configuration ([`ProfileMismatch`](DeserializeError::ProfileMismatch));
 /// - another language ([`FeatureAbsent`](DeserializeError::FeatureAbsent));
 /// - another set of packages ([`MissingProvider`](DeserializeError::MissingProvider),
-///   [`MissingDefinition`](DeserializeError::MissingDefinition)).
+///   [`MissingDefinition`](DeserializeError::MissingDefinition));
+/// - other arguments of a callable, or another configuration of an argument parser
+///   ([`UnresolvedArgumentSpec`](DeserializeError::UnresolvedArgumentSpec)).
 ///
 /// Other variants report that the reading program has not registered or supplied what
 /// the data needs ([`UnknownIdentifier`](DeserializeError::UnknownIdentifier),
@@ -484,6 +521,27 @@ pub enum DeserializeError {
     UnexpectedArgumentSpecPayload {
         /// The index of the serialized argument in invocation order, counted from 0.
         index: usize,
+    },
+    /// A serialized value identifies an argument spec that the reading program does not
+    /// have.
+    ///
+    /// The argument specs of a
+    /// [`StandaloneArgumentsSpec`](crate::core::specs::StandaloneArgumentsSpec) are
+    /// serialized as values that its owner, or a parser of the owner's arguments, resolves
+    /// to an existing argument spec. This error occurs when the value does not lead to one:
+    /// for instance, when it contains an index beyond the declared arguments, or a key that
+    /// a [`KeyValsArgumentParser`](crate::core::constructs::KeyValsArgumentParser) has no
+    /// spec for. The callable spec of the reading program is then not configured as the one
+    /// that the data was written with.
+    ///
+    /// An implementation of
+    /// [`deserialize_owned_argument_spec`](crate::core::specs::CallableSpec::deserialize_owned_argument_spec)
+    /// or of
+    /// [`deserialize_nested_argument_spec`](crate::core::constructs::ArgumentParser::deserialize_nested_argument_spec)
+    /// reports this error for such a value.
+    UnresolvedArgumentSpec {
+        /// The description of what is missing, as a message of its own.
+        detail: String,
     },
     /// An implementation failed to rebuild an object, for a reason of its own.
     ///
@@ -932,6 +990,9 @@ impl fmt::Display for DeserializeError {
                  the callable spec does not override ‘deserialize_argument_spec’",
                 index.saturating_add(1)
             ),
+            DeserializeError::UnresolvedArgumentSpec { detail } => {
+                write!(f, "Unresolved reference to an argument spec: {detail}")
+            }
             DeserializeError::Failed { detail, .. } => {
                 write!(f, "Deserialization failed: {detail}")
             }

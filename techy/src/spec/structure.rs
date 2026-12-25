@@ -30,6 +30,7 @@
 //! different things spec-side.
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
@@ -37,6 +38,10 @@ use core::fmt;
 
 use crate::constructs::{ConstructParserResult, ParseContext};
 use crate::node::{ArgumentExt, BuildId, ContentNodes};
+use crate::serialize::{
+    DeserializeContext, DeserializeError, SerialValue, SerializableLang, SerializeContext,
+    SerializeError,
+};
 use crate::state::{Lang, ParsingStateDelta};
 
 /// What an [`ArgumentParser`] returns for a *provided* argument: the region's staged
@@ -189,6 +194,80 @@ pub trait ArgumentParser<L: Lang>: fmt::Debug + Send + Sync + Any {
     /// input.
     fn can_match_empty(&self) -> bool {
         true
+    }
+
+    /// Serializes a reference to an argument spec that this parser hands out, so that
+    /// [`deserialize_nested_argument_spec`](ArgumentParser::deserialize_nested_argument_spec)
+    /// can find the same argument spec again. Returns `Ok(None)` if `argument_spec` is not
+    /// one of this parser's.
+    ///
+    /// **When to override.** Most argument parsers keep the default, which returns
+    /// `Ok(None)`. Override both methods if the parser holds argument specs of its own and
+    /// records parts of its argument with them, on nodes whose spec is a
+    /// [`StandaloneArgumentsSpec`](super::StandaloneArgumentsSpec). The values of a
+    /// [`KeyValsArgumentParser`](crate::core::constructs::KeyValsArgumentParser) are such
+    /// parts, each read with the argument spec of its key. No callable declares these
+    /// argument specs, so only the parser can tell which one a node refers to.
+    ///
+    /// **What to return.** Compare `argument_spec` with the parser's argument specs by
+    /// identity ([`Arc::ptr_eq`]), and return a value that names the match, such as its key.
+    /// The value does not describe the argument spec: the reading program has a parser of
+    /// the same configuration, which returns its own argument spec for this name. The parser
+    /// must therefore hold its argument specs. One that it creates anew in each parse cannot
+    /// be found again.
+    ///
+    /// If none matches, the argument spec can belong to the parser of one of the parser's
+    /// argument specs. Call this method on each of these parsers, and return the first
+    /// answer together with the name of the argument spec it came from. If your parser can
+    /// reach itself again in this way, make sure that the search ends: do not search the
+    /// same parser twice.
+    ///
+    /// This method is called by the default of
+    /// [`CallableSpec::serialize_owned_argument_spec`](super::CallableSpec::serialize_owned_argument_spec).
+    ///
+    /// # Errors
+    ///
+    /// The default returns no error. An override returns an error when it cannot serialize
+    /// a reference to one of its own argument specs.
+    fn serialize_nested_argument_spec(
+        &self,
+        argument_spec: &Arc<ArgumentSpec<L>>,
+        cx: &mut SerializeContext<'_, L>,
+    ) -> Result<Option<SerialValue>, SerializeError>
+    where
+        L: SerializableLang,
+    {
+        let _ = (argument_spec, cx);
+        Ok(None)
+    }
+
+    /// Returns the argument spec of this parser that `value` refers to: the counterpart of
+    /// [`serialize_nested_argument_spec`](ArgumentParser::serialize_nested_argument_spec),
+    /// which wrote `value`.
+    ///
+    /// A parser that overrides one of the two methods overrides both. Return a clone of the
+    /// `Arc` that the parser holds, not a new argument spec, so that the nodes that are read
+    /// back share it with the parser.
+    ///
+    /// # Errors
+    ///
+    /// `value` is untrusted input, and an implementation returns an error for any value
+    /// that it did not write: [`DeserializeError::Value`] for a value of the wrong form, and
+    /// [`DeserializeError::UnresolvedArgumentSpec`] for a reference to an argument spec that
+    /// the parser does not have. The default returns
+    /// [`DeserializeError::UnresolvedArgumentSpec`] for every value.
+    fn deserialize_nested_argument_spec(
+        &self,
+        value: &SerialValue,
+        cx: &mut DeserializeContext<'_, L>,
+    ) -> Result<Arc<ArgumentSpec<L>>, DeserializeError>
+    where
+        L: SerializableLang,
+    {
+        let _ = (value, cx);
+        Err(DeserializeError::UnresolvedArgumentSpec {
+            detail: String::from("The argument parser has no argument specs of its own"),
+        })
     }
 }
 

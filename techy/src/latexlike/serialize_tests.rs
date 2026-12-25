@@ -42,6 +42,8 @@ use super::{
     ParagraphBreakSpec, ParagraphBreakStyle, SpecialsSpec, VerbatimBehavior,
 };
 
+mod standalone_arguments;
+
 // --- fixtures ---------------------------------------------------------------------------
 
 /// The oracle vocabulary as a shared, stamped package: `\emph{m}`, `\frac{m}{m}`,
@@ -476,21 +478,6 @@ fn an_unstamped_spec_of_an_identity_only_type_is_a_write_error() {
     for (spec, name) in unstamped.iter().zip(expected) {
         let error = session.intern_spec(spec).unwrap_err();
         assert!(matches!(innermost_write(&error), SerializeError::MissingProvenance { spec } if *spec == name), "{error}");
-    }
-}
-
-#[test]
-fn a_standalone_arguments_spec_is_a_write_error() {
-    // With or without an owner, also when the owner itself can be written.
-    let oracle = oracle_package();
-    let owner = Arc::clone(oracle.get(CallableType::Macro, "emph").unwrap());
-    let argument = Arc::clone(&owner.arguments()[0]);
-    for owner in [Some(owner), None] {
-        let spec: Arc<dyn CallableSpec<Latexlike>> =
-            Arc::new(StandaloneArgumentsSpec::new(owner, [Arc::clone(&argument)]));
-        let mut session = SerdeSession::<Latexlike>::new();
-        let error = session.intern_spec(&spec).unwrap_err();
-        assert!(matches!(innermost_write(&error), SerializeError::Unsupported), "{error}");
     }
 }
 

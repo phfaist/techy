@@ -412,6 +412,22 @@
 //! providers are written in full (their definitions as spec positions), the error spec
 //! and the preset's simple specs (`\begin`, `\end`, the paragraph break, `\input`) in
 //! self-contained forms (a stamped `\begin` or `\input` spec goes by identity too).
+//!
+//! A [`StandaloneArgumentsSpec`](crate::core::specs::StandaloneArgumentsSpec) — the spec of
+//! the value of a key in a key-value list — is created by the parser that records the
+//! value, so no provider holds it. It is written through its owner, the callable spec whose
+//! arguments were being parsed: the position of the owner's entry, plus one value per
+//! argument spec, which the owner writes and resolves. Each argument spec therefore reads
+//! back as the very instance that the owner on the reading side, or a parser of the owner's
+//! arguments, holds.
+//! The owner's methods are
+//! [`serialize_owned_argument_spec`](crate::core::specs::CallableSpec::serialize_owned_argument_spec)
+//! and [`deserialize_owned_argument_spec`](crate::core::specs::CallableSpec::deserialize_owned_argument_spec),
+//! the parser's
+//! [`serialize_nested_argument_spec`](crate::core::constructs::ArgumentParser::serialize_nested_argument_spec)
+//! and [`deserialize_nested_argument_spec`](crate::core::constructs::ArgumentParser::deserialize_nested_argument_spec).
+//! Only a callable spec or a parser that brings argument specs of its own overrides them.
+//!
 //! The readers of the crate's own forms are registered with
 //! [`register_core_readers`]; a language's own helper calls it and adds its own (the
 //! preset's [`latexlike::serialize::register`](crate::latexlike::serialize::register)).
@@ -463,11 +479,13 @@
 //!
 //! - [`SerializeError`], the write side: a type's own failure, wrapped with the table
 //!   and node it happened in; a reference cycle; a spec without a provenance stamp; an
-//!   argument spec the default rule cannot serialize; a value nesting too deep.
+//!   argument spec the default rule cannot serialize; arguments on their own without an
+//!   owner, or with an argument spec that the owner cannot identify; a value nesting too
+//!   deep.
 //! - [`DeserializeError`], the read side: every validation failure, naming what failed —
 //!   a malformed value, an index out of range or into the wrong table, an unknown
 //!   identifier, a version or profile mismatch, a segment out of order, a missing
-//!   provider or definition, a span outside its source, a digest mismatch, and so on.
+//!   provider, definition, or argument spec, a span outside its source, a digest mismatch, and so on.
 //! - [`RegistrationError`], setting a session up: duplicate table names or identifiers,
 //!   a handle of another session.
 //! - [`SerialValueError`], converting plain data to or from a `SerialValue`: the
