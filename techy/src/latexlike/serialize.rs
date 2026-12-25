@@ -524,9 +524,10 @@ where
 ///
 /// It registers, on the session's specs and providers tables, the readers of the crate's
 /// own spec and provider types (through [`register_core_readers`]: the identity form of
-/// stamped specs, packages, scopes, fallback providers, the error spec) and of the
-/// preset's self-contained spec forms (`latexlike.begin`, `latexlike.end`,
-/// `latexlike.paragraph-break`, `latexlike.input`).
+/// stamped specs, the error spec, the spec of arguments on their own, packages, scopes,
+/// fallback providers) and of the preset's self-contained spec forms
+/// (`latexlike.begin`, `latexlike.end`, `latexlike.paragraph-break`,
+/// `latexlike.input`).
 ///
 /// Call it once per reading session, after [`SerdeSession::new`]; a writing session needs
 /// no preparation. Which providers the reading environment offers is a separate matter: a

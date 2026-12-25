@@ -79,10 +79,10 @@ impl<O: SourceOrigin> Source<O> {
         reference: impl Into<String>,
         triggered_at: SourceSpan<O>,
     ) -> Self {
-        Source {
-            provenance: SourceProvenance::Resolved { reference: reference.into(), triggered_at },
-            ..Source::new(content)
-        }
+        Source::new(content).with_provenance(SourceProvenance::Resolved {
+            reference: reference.into(),
+            triggered_at,
+        })
     }
 
     /// Creates a source whose content was synthesized during parsing — a macro expansion,
@@ -96,13 +96,10 @@ impl<O: SourceOrigin> Source<O> {
         description: impl Into<String>,
         triggered_at: SourceSpan<O>,
     ) -> Self {
-        Source {
-            provenance: SourceProvenance::Synthesized {
-                description: description.into(),
-                triggered_at,
-            },
-            ..Source::new(content)
-        }
+        Source::new(content).with_provenance(SourceProvenance::Synthesized {
+            description: description.into(),
+            triggered_at,
+        })
     }
 
     /// Sets the origin of this source, conventionally the URL the content was obtained
@@ -203,6 +200,32 @@ impl<O: SourceOrigin> Source<O> {
     /// before this one.
     pub fn including_sources(&self) -> IncludingSources<'_, O> {
         IncludingSources { next: Some(self) }
+    }
+
+    /// Takes the source that triggered this one out of this source's provenance, which
+    /// becomes [`SourceProvenance::Primary`]. Only for a source that is being dropped.
+    fn take_triggering_source(&mut self) -> Option<Arc<Source<O>>> {
+        match core::mem::replace(&mut self.provenance, SourceProvenance::Primary) {
+            SourceProvenance::Primary => None,
+            SourceProvenance::Resolved { triggered_at, .. }
+            | SourceProvenance::Synthesized { triggered_at, .. } => Some(triggered_at.source),
+        }
+    }
+}
+
+/// Releases a provenance chain one source after the other. Serialized data can contain
+/// such a chain of any length, and the default would release every source inside the
+/// release of the source that it triggered, down the stack.
+impl<O: SourceOrigin> Drop for Source<O> {
+    fn drop(&mut self) {
+        let mut next = self.take_triggering_source();
+        while let Some(source) = next {
+            // A source that is still in use elsewhere ends the chain. Otherwise the source
+            // that triggered it is taken out of it before it is dropped, so that its own
+            // drop finds nothing left to release.
+            next = Arc::into_inner(source)
+                .and_then(|mut source| source.take_triggering_source());
+        }
     }
 }
 
@@ -797,6 +820,61 @@ mod tests {
         assert!(matches!(chain[0], SourceProvenance::Synthesized { .. }));
         assert!(matches!(chain[1], SourceProvenance::Resolved { .. }));
         assert!(matches!(chain[2], SourceProvenance::Primary));
+    }
+
+    #[test]
+    fn a_long_provenance_chain_is_dropped_without_exhausting_the_stack() {
+        // The chain is built and dropped in a thread whose stack size is set here, so that
+        // the test does not depend on the stack that the test harness gives its threads.
+        // A release that nests once per source overflows this stack long before this
+        // length, in an optimized build as well.
+        const LENGTH: usize = 50_000;
+        const STACK_SIZE: usize = 256 * 1024;
+        let build_and_drop = || {
+            let primary = arc_source("x");
+            let mut last = Arc::clone(&primary);
+            for _ in 0..LENGTH {
+                last =
+                    Arc::new(Source::synthesized("x", "expansion", SourceSpan::entire(&last)));
+            }
+            assert_eq!(last.including_sources().count(), LENGTH + 1);
+            assert_eq!(Arc::strong_count(&primary), 2);
+            drop(last);
+            // The whole chain is gone, down to the primary source.
+            assert_eq!(Arc::strong_count(&primary), 1);
+        };
+        let thread = std::thread::Builder::new().stack_size(STACK_SIZE).spawn(build_and_drop);
+        thread.unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn dropping_a_source_leaves_a_triggering_source_in_use_alone() {
+        // a (primary) <- b <- c <- d, with `b` held elsewhere.
+        let a = arc_source("a");
+        let b: Arc<Source> = Arc::new(Source::resolved("b", "b.tex", SourceSpan::entire(&a)));
+        let c: Arc<Source> =
+            Arc::new(Source::synthesized("c", "expansion", SourceSpan::entire(&b)));
+        let d: Arc<Source> =
+            Arc::new(Source::synthesized("d", "expansion", SourceSpan::entire(&c)));
+        // Weak references do not keep a source in use.
+        let (weak_c, weak_d) = (Arc::downgrade(&c), Arc::downgrade(&d));
+        drop(c);
+        assert_eq!(d.including_sources().count(), 4);
+
+        drop(d);
+        // `c` and `d` are released; `b` is whole, and still holds `a`.
+        assert!(weak_c.upgrade().is_none() && weak_d.upgrade().is_none());
+        assert_eq!(Arc::strong_count(&b), 1);
+        match b.provenance() {
+            SourceProvenance::Resolved { reference, triggered_at } => {
+                assert_eq!(reference, "b.tex");
+                assert!(Arc::ptr_eq(triggered_at.source(), &a));
+            }
+            other => panic!("expected Resolved provenance, got {:?}", other),
+        }
+        assert_eq!(Arc::strong_count(&a), 2);
+        drop(b);
+        assert_eq!(Arc::strong_count(&a), 1);
     }
 
     #[test]

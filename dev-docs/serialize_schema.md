@@ -222,7 +222,7 @@ very segment is the worked example there):
 |---|---|---|---|
 | 0 | `sources` | homogeneous | `core.source` |
 | 1 | `states` | homogeneous | `core.state` |
-| 2 | `specs` | heterogeneous | per entry (`core.provider-spec-identity`, `core.error-spec`, `latexlike.begin`, …) |
+| 2 | `specs` | heterogeneous | per entry (`core.provider-spec-identity`, `core.error-spec`, `core.standalone-arguments-spec`, `latexlike.begin`, …) |
 | 3 | `providers` | heterogeneous | per entry (`core.package`, `core.scope`, `core.fallback-provider`) |
 | 4 | `trees` | heterogeneous by annotation type | `core.tree` for the unit annotation; a registered identifier per other annotation type |
 | 5 | `diagnostics` | homogeneous | `core.diagnostic` |
@@ -356,6 +356,11 @@ Entries of the specs table are callable specs, each under its own identifier:
   (core `StdCallableSpec`, latexlike `MacroSpec`, `EnvironmentSpec`, `SpecialsSpec`,
   and stamped `BeginSpec`/`InputMacroSpec`).
 - `core.error-spec` — `{"detail"?: "<text>"}` (self-contained).
+- `core.standalone-arguments-spec` — the spec of a node that records arguments on their
+  own (`StandaloneArgumentsSpec`: the value of a key in a key-value list):
+  `{"owner": <index into specs>, "arguments": [<owner-owned>…]}`. `owner` is the callable
+  spec whose arguments were being parsed. `arguments` has one value per argument spec, in
+  order: a reference that the owner writes and resolves. The forms are below.
 - language-owned self-contained forms — `latexlike.begin {end_command_name}`,
   `latexlike.end {}`, `latexlike.paragraph-break {}`, `latexlike.input {persist_state,
   attached_slot_ext}` (§5).
@@ -371,6 +376,70 @@ Example (entry 0 — `\e`, defined in package `d`, which is providers entry 1):
     "callable_type": "macro",
     "definition": {"name":"e"}
   }
+}
+```
+
+**References to argument specs.** An argument spec holds a parser and has no form of its
+own. In a `core.standalone-arguments-spec` entry, each value of `arguments` names an
+argument spec, and the live objects of the reading side resolve the name to the very
+instance they hold ([§dd-dr:standalone-arguments]). Two kinds of objects write such a
+value:
+
+- **The owner** (`CallableSpec::serialize_owned_argument_spec`; read by
+  `deserialize_owned_argument_spec`). The default writes one of (`WireOwnedArgumentSpec`):
+  - `<int>` — the declared argument spec at this index, counted from 0;
+  - `{"argument": <int>, "nested": <parser-owned>}` — an argument spec that the parser of
+    the declared argument at index `argument` identifies.
+
+  A callable spec that overrides the two methods writes a value of its own.
+- **An argument parser** (`ArgumentParser::serialize_nested_argument_spec`; read by
+  `deserialize_nested_argument_spec`). The key-value list parser
+  (`KeyValsArgumentParser`) writes one of (`WireKeyValsArgumentSpec`, defined beside the
+  parser in `techy/src/constructs/keyvals_parser.rs`):
+  - `<slot>` — the value spec of this slot, where a slot is `{"key": "<key>"}`, a key that
+    has a value spec of its own, or `"unknown"`, the value spec of every other key;
+  - `{"slot": <slot>, "nested": <parser-owned>}` — an argument spec that the parser of this
+    value spec identifies. A list that is itself a value resolves this way, one level at a
+    time.
+
+  By default a parser identifies no argument spec, and its reader refuses every value.
+
+`nested` is always a required key, and a `null` there is a value for the parser. The
+writer takes the first match: a declared argument spec before the parsers of the
+declared arguments, a slot of the list before the parsers of its values, the keys in the
+order of their text before `"unknown"`. An index or a key that the reading side lacks, and
+any `nested` value for a parser that identifies no argument specs, is
+`DeserializeError::UnresolvedArgumentSpec`; a value of another form than the ones above is
+`DeserializeError::Value`. A spec without an owner (`SerializeError::MissingArgumentsOwner`)
+and an argument spec that the owner does not find (`SerializeError::UnidentifiedArgumentSpec`)
+cannot be written. Every `nested` is one level of the value, so the nesting bound of an
+entry also bounds how deeply lists can stand inside one another
+(`SerialValueError::NestingTooDeep`). The writer reports the same error if its search comes
+to more than 64 lists inside one another, even if the argument spec it looks for stands less
+deep.
+
+Entries that share a value spec within one list share one spec object, so they refer to one
+entry of this table. The argument of the node itself needs no reference: it is the
+argument spec #0 of the node's spec, by the index rule of §4.5.
+
+Example, from the golden file `techy/tests/golden/serialize/key_value_arguments.json`:
+`\plot` (entry 0) has one argument, a list with a value spec for the keys `mark` and
+`style`, and the value of `style` is a list with a value spec for the key `dash`. For
+`\plot[mark=*, x=1, style=[dash=*, y=2], z]`, the values of `mark`, of `x` and of `dash`
+have these specs (three of the five such entries; the others belong to `style` and `y`):
+
+```json
+{
+  "identifier": "core.standalone-arguments-spec",
+  "data": {"owner":{"$index":[2,0]},"arguments":[{"argument":0,"nested":{"key":"mark"}}]}
+}
+{
+  "identifier": "core.standalone-arguments-spec",
+  "data": {"owner":{"$index":[2,0]},"arguments":[{"argument":0,"nested":"unknown"}]}
+}
+{
+  "identifier": "core.standalone-arguments-spec",
+  "data": {"owner":{"$index":[2,0]},"arguments":[{"argument":0,"nested":{"slot":{"key":"style"},"nested":{"key":"dash"}}}]}
 }
 ```
 
@@ -600,6 +669,9 @@ type's decision, recorded in its `SerializableObject` impl:
 - Scopes and fallback providers (definitions made during a parse) are self-contained
   entries whose definitions refer to spec entries; the error spec and the preset's
   simple specs (`\begin`, `\end`, paragraph break, `\input`) are self-contained.
+- The spec of arguments on their own (`core.standalone-arguments-spec`) is created during a
+  parse, so no provider holds it. It is rebuilt around identities: its owner, a spec entry,
+  and its argument specs, which the owner in the reading environment supplies (§4.3).
 
 The **reading environment** is what identity entries resolve against: for the crate's
 own providers, a `KnownProviders` directory the reading program sets as the session's

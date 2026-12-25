@@ -194,7 +194,203 @@ directly — that is also how per-argument parsing-state deltas are attached
 [`ArgumentSpec`](crate::core::specs::ArgumentSpec) documentation), and how
 the parsers that no code selects are reached, such as
 [`TerminatedArgumentParser`](crate::core::constructs::TerminatedArgumentParser)
-for an argument that runs up to a fixed string (`\phf … \endphf`).
+for an argument that runs up to a fixed string (`\phf … \endphf`), and
+[`KeyValsArgumentParser`](crate::core::constructs::KeyValsArgumentParser) for a
+list of keys and values, the subject of the next section.
+
+## Key-value arguments
+
+`\includegraphics[width=5cm, angle=90, draft]{…}` takes options as a list of keys
+and values. An argument declared with
+[`KeyValsArgumentParser`](crate::core::constructs::KeyValsArgumentParser) is read
+as such a list during the parse: every entry, key and value becomes a node of the
+tree, and every key can have a value parser of its own. A plain list such as
+`\cite{knuth, lamport}` is the same argument without values.
+
+No argument code stands for this parser, because it needs a configuration. A
+complete example, which you can copy and adapt:
+
+```rust
+use std::sync::Arc;
+use techy::core::constructs::{KeyValsArgumentParser, KeyValsSyntax, KeyValsValueGroup};
+use techy::core::specs::{ArgumentSpec, Package};
+use techy::core::token::GroupRule;
+use techy::core::{Language, ParsingState, ParsingStateDelta};
+use techy::error::Recovery;
+use techy::extract::{self, KeyValsArgument};
+use techy::latexlike::{
+    argument_specs, standalone_arguments_form, CallableType, GroupType, Latexlike,
+    LatexlikeDriver, MacroSpec, Mode,
+};
+
+let pair = |open: &str, close: &str| {
+    Arc::new(GroupRule { group_type: GroupType::Content, open: open.into(), close: close.into() })
+};
+
+// The list: `[…]`, with `,` and `=` as separators, and `{…}` to protect a value.
+let list = KeyValsArgumentParser::any_of(
+    [pair("[", "]")],
+    KeyValsSyntax::new(KeyValsValueGroup::Rules(vec![pair("{", "}")])),
+)
+.optional()
+.with_standalone_arguments_form(standalone_arguments_form());
+
+// `caption` takes a braced group and nothing else.
+let caption = argument_specs(["BracedOnly"]).unwrap().remove(0);
+// `formula` is read like any other value, but in math mode.
+let formula = ArgumentSpec::new(list.value_parser(), "formula")
+    .with_state_delta(ParsingStateDelta::new().mode(Mode::Math));
+let list = list.with_key("caption", caption).with_key("formula", Arc::new(formula));
+
+// `\plot[…]{…}`: the list, then a mandatory argument declared with a code.
+let mut arguments = vec![Arc::new(ArgumentSpec::new(list, "options"))];
+arguments.extend(argument_specs(["m"]).unwrap());
+
+let mut package: Package<Latexlike> = Package::new("mydefs");
+package.insert(CallableType::Macro, "plot", MacroSpec::new(arguments));
+let language: Language<Latexlike> = Language::new(
+    LatexlikeDriver::new(Recovery::Strict),
+    ParsingState::lang_initial_with_packages([package]).expect("seed state"),
+);
+
+let result = language
+    .parse(r"\plot[width = 5cm, caption={Rise, then fall}, formula=x+y, draft]{data.csv}")
+    .unwrap();
+let plot = result.tree.root().child(0).unwrap();
+let Some(KeyValsArgument::List(options)) = extract::keyvals_argument(plot, 0).unwrap() else {
+    panic!("this argument is a list")
+};
+assert_eq!(options.len(), 4);
+let content = |key: &str| options.get(key).unwrap().value().unwrap().content().unwrap();
+assert_eq!(content("width").source_text(), Some("5cm"));
+assert_eq!(content("caption").source_text(), Some("Rise, then fall"));
+assert_eq!(content("formula").first().unwrap().parsing_state().mode(), Mode::Math);
+assert!(options.get("draft").unwrap().value().is_none()); // a bare key
+assert_eq!(plot.argument_content_nodes(1).unwrap().source_text(), Some("data.csv"));
+```
+
+[Node trees](crate::guide::node_trees#key-value-lists) describes the reading side,
+[`extract::keyvals_argument`](crate::extract::keyvals_argument), and the tree of a list.
+
+**The delimiters.**
+[`new`](crate::core::constructs::KeyValsArgumentParser::new) takes any group of a
+class, such as `{…}`, and
+[`any_of`](crate::core::constructs::KeyValsArgumentParser::any_of) delimiter pairs
+of the parser's own, such as `[…]`. The argument is mandatory unless you call
+[`optional`](crate::core::constructs::KeyValsArgumentParser::optional), and there
+is no single-expression fallback for it.
+
+**The syntax**
+([`KeyValsSyntax`](crate::core::constructs::KeyValsSyntax)) is fixed when the
+parser is created: the entry separator (`,`), the key-value separator (`=`, or
+`None` for a list of keys only), whether whitespace and comments around keys and
+around values are left out of them (both on by default), and the delimiters that
+can protect a value. These delimiters are either a group class
+([`KeyValsValueGroup::Class`](crate::core::constructs::KeyValsValueGroup::Class)),
+which works only where the parsing state recognizes the group, or rules of the
+list's own
+([`KeyValsValueGroup::Rules`](crate::core::constructs::KeyValsValueGroup::Rules)),
+which also work under a parsing state that reads the braces as characters. A
+separator inside a group, or inside an argument of a callable, is content.
+
+**The form of a value node.** A list with a key-value separator needs
+[`with_standalone_arguments_form`](crate::core::constructs::KeyValsArgumentParser::with_standalone_arguments_form):
+a value is recorded on a callable node without a name, and the language says which
+callable type and invocation syntax stand on it. For a latexlike language, pass
+[`latexlike::standalone_arguments_form()`](crate::latexlike::standalone_arguments_form),
+as above. For another language, see
+[Arguments on their own](crate::guide::custom_lang#arguments-on-their-own).
+
+**Configuration errors.** The builder checks nothing. If this form is missing, a key
+is given twice, the separators are equal or whitespace, or a list of delimiter rules
+is empty, the parser reports an implementation error each time it runs, even where
+the argument is absent. This error stops a tolerant parse as well, so parse one
+input that uses the definition to test it.
+
+**Keys** can hold any nodes, unless
+[`with_keys_as_plain_characters`](crate::core::constructs::KeyValsArgumentParser::with_keys_as_plain_characters)
+is set. Stray separators make no entries: `[a, , b,]` has two.
+
+**Values.** [`with_key`](crate::core::constructs::KeyValsArgumentParser::with_key)
+gives a key an [`ArgumentSpec`](crate::core::specs::ArgumentSpec) for its value.
+Any argument parser can read a value, another `KeyValsArgumentParser` included
+(`style={color=red, width=2}`). The value of every other key is read by the spec
+set with
+[`with_unknown_key_value`](crate::core::constructs::KeyValsArgumentParser::with_unknown_key_value),
+or else by the default value parser. This one reads a group in the protecting
+delimiters, as in `caption={a, b}`, or everything up to the next entry separator,
+as in `width=5cm`. For a key that only needs another parsing state, combine it
+with a state delta, as `formula` does above
+([`value_parser`](crate::core::constructs::KeyValsArgumentParser::value_parser)).
+
+A bare key and an empty value are different, and the tree keeps them apart:
+
+| Written | Read as |
+|---|---|
+| `[draft]` | a **bare key**: the entry has no value |
+| `[draft=]` | an **empty value**: the entry has a value, and its content is empty |
+
+A value is also empty if the key has a parser of its own and that parser finds no
+argument, for instance `[mark=]` with an optional star as the value of `mark`.
+
+**The plain form.** Some arguments take a list or simple content, like the tag in
+`\item[My tag]`. With
+[`with_plain_form`](crate::core::constructs::KeyValsArgumentParser::with_plain_form),
+an argument without a separator at its top level is a plain value, with the nodes
+inside the group as its content. Its group has the class of its delimiters, whereas
+the group of a list has no class. The class passed to the method is the one of a
+lone group to look through, as the code `o` does for `{…}`:
+
+| Written | with `.with_plain_form(Some(GroupType::Content))` |
+|---|---|
+| `[My tag]` | the plain value `My tag` |
+| `[Hello, world]` | a list of the keys `Hello` and `world` |
+| `[{Hello, world}]` | the plain value `Hello, world` |
+| `[tag=x]` | a list: the key `tag` with the value `x` |
+
+Without the plain form, every argument is a list, and `[My tag]` has the one key
+`My tag`.
+
+**What is reported.** Besides a missing mandatory argument and a missing closing
+delimiter, the parser has three conditions of its own:
+
+- [`UnexpectedContentAfterValue`](crate::core::constructs::UnexpectedContentAfterValue)
+  (error): something other than whitespace and comments follows a value before the
+  next entry separator, as in `[caption={a} b]`;
+- [`KeyNotPlainCharacters`](crate::core::constructs::KeyNotPlainCharacters)
+  (error): a key contains a group, a callable or a comment, in a list that allows
+  characters only;
+- [`SeparatorReadAsSpecials`](crate::core::constructs::SeparatorReadAsSpecials)
+  (warning): the language reads a separator as the beginning of specials, for
+  instance of `,,`, so that it does not separate anything. Right after a value, specials
+  are unexpected content as well. If they begin with the entry separator, as in
+  `[caption={a},,b]`, you get this warning and then the error; other specials give the
+  error only.
+
+**What is left to you.** An unknown key, a repeated key and a key without a value
+are not reported, because only your definition knows what is allowed. Check them
+when you read the list.
+[Learn techy by example](crate::guide::learn_by_example#extracting-content) shows
+such a loop.
+
+A paragraph break is not reported either. In the preset's default style it is
+whitespace, trimmed like other whitespace. Under
+[`ParagraphBreakStyle::Specials`](crate::latexlike::ParagraphBreakStyle::Specials) it
+is a node, and so it is content of the key or value it stands in, and unexpected
+content after a complete value such as `{a}`. If your language does not allow
+paragraph breaks in a list, report them when you read the list. If blank lines
+should be plain whitespace in either style, turn the paragraph rules off in the
+state delta of the argument
+([`ParagraphOverrides::disable`](crate::core::token::ParagraphOverrides::disable)).
+This covers the whole argument, including the inside of `{…}`.
+
+**The pitfall: a value parser with a single-expression fallback.** The parser of a
+value does not know the separators of the list. If `caption` above had the code
+`m`, the empty value in `[caption=, draft]` would be filled by the fallback, which
+takes the next single expression: the comma. The comma then separates nothing, and
+the error, if there is one, is reported for `draft`. Use `BracedOnly`, or
+[`with_expression_fallback(false)`](crate::core::constructs::GroupArgumentParser::with_expression_fallback)
+on the parser type, and the missing group is reported instead.
 
 ## Scoped and body-scoped definitions
 
@@ -260,7 +456,9 @@ Two silent traps and one non-check, all documented on the API items:
   escape-shadowed. See [`Package::insert`](crate::core::specs::Package::insert).
 - **The `m` code's single-expression fallback** can silently consume sibling
   content when a group was intended — see
-  [the argument-codes section](#argument-codes) above.
+  [the argument-codes section](#argument-codes) above. As the parser of a value
+  in a [key-value list](#key-value-arguments), it can take the separator that
+  follows an empty value.
 - **Registration performs no spec-type/callable-type cross-check —
   deliberately.** A plain macro-shaped spec registered under the environment
   type is legitimate: its declared arguments parse after `\begin{name}` and

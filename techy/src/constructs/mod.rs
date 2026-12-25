@@ -49,6 +49,9 @@ mod embellishments_parser;
 mod environment_parser;
 mod group_parser;
 mod invocation_parser;
+mod keyvals_parser;
+#[cfg(test)]
+mod keyvals_parser_tests;
 mod nodes_parser;
 mod root_parser;
 #[cfg(test)]
@@ -81,6 +84,11 @@ pub use group_parser::{
     GroupAfterEffectsFn, GroupParser, UnclosedGroup, UnclosedGroupFound,
 };
 pub use invocation_parser::{parse_declared_arguments, StdInvocationParser};
+pub use keyvals_parser::{
+    KeyNotPlainCharacters, KeyValsArgumentParser, KeyValsSyntax, KeyValsValueArgumentParser,
+    KeyValsValueGroup, SeparatorReadAsSpecials, StandaloneArgumentsForm,
+    UnexpectedContentAfterValue,
+};
 pub use nodes_parser::{
     CommandResolutionFailed, ExpressionCallableRequiresContent, NodesOutcome, NodesParser,
     StopCause, StopSpec, StrayGroupClose, TokenStopCondition, TokenStopKind,
@@ -1587,6 +1595,72 @@ impl<'a, 's, L: Lang> ParseContext<'a, 's, L> {
         let result = f(self);
         self.session.pop_frame();
         result
+    }
+
+    /// Runs `f` with `owner` recorded as the callable whose arguments are being
+    /// parsed. While `f` runs, [`arguments_owner`](ParseContext::arguments_owner)
+    /// returns `owner`; afterwards it returns what it returned before, on the `Ok`
+    /// and `Err` results of `f` alike.
+    ///
+    /// An [`ArgumentParser`](crate::core::constructs::ArgumentParser) does not receive
+    /// the callable that it parses an argument for. Most parsers never need it. A parser
+    /// that records arguments on their own, with no command or specials in front of them,
+    /// does: it creates a
+    /// [`StandaloneArgumentsSpec`](crate::core::specs::StandaloneArgumentsSpec), which
+    /// names the callable whose arguments were being parsed.
+    ///
+    /// [`parse_declared_arguments`] calls this method around each argument, so a callable
+    /// whose arguments are parsed by it, or by the standard [`StdInvocationParser`], needs
+    /// nothing more. Call the method yourself in a custom invocation parser that calls
+    /// argument parsers directly, with the spec of the invocation as the owner:
+    ///
+    /// ```
+    /// use techy::core::constructs::{
+    ///     ConstructParserResult, Invocation, ParseContext, ParsedArgumentNodes,
+    /// };
+    /// use techy::core::specs::ArgumentSpec;
+    /// use techy::latexlike::Latexlike;
+    ///
+    /// /// Parses one argument that a custom invocation parser reads by itself.
+    /// fn parse_own_argument(
+    ///     cx: &mut ParseContext<'_, '_, Latexlike>,
+    ///     invocation: &Invocation<'_, Latexlike>,
+    ///     argument: &ArgumentSpec<Latexlike>,
+    /// ) -> ConstructParserResult<Latexlike, Option<ParsedArgumentNodes<Latexlike>>> {
+    ///     cx.with_arguments_owner(invocation.spec, |cx| {
+    ///         argument.parser.parse_argument(cx, argument)
+    ///     })
+    /// }
+    /// ```
+    ///
+    /// Forgetting the call does not fail the parse: the parsers then see the owner of the
+    /// enclosing argument, or none.
+    pub fn with_arguments_owner<R>(
+        &mut self,
+        owner: &Arc<dyn CallableSpec<L>>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.session.push_arguments_owner(Arc::clone(owner));
+        let result = f(self);
+        self.session.pop_arguments_owner();
+        result
+    }
+
+    /// Returns the callable whose arguments are being parsed: the owner that the
+    /// innermost running [`with_arguments_owner`](ParseContext::with_arguments_owner)
+    /// call set, or `None` when no argument is being parsed.
+    ///
+    /// The spec is the very `Arc` that the invocation was resolved to. Inside an argument
+    /// of `\outer` that contains `\inner{…}`, the parser of the argument of `\inner`
+    /// sees the spec of `\inner`, and a parser that runs in the argument of `\outer`
+    /// after `\inner` sees the spec of `\outer` again. The rest of the argument's
+    /// content belongs to the argument too: the body of an environment that stands in the
+    /// argument of `\outer` is parsed with `\outer` as the owner.
+    ///
+    /// A parser that records arguments on their own passes the answer to
+    /// [`StandaloneArgumentsSpec::new`](crate::core::specs::StandaloneArgumentsSpec::new).
+    pub fn arguments_owner(&self) -> Option<Arc<dyn CallableSpec<L>>> {
+        self.session.arguments_owner().cloned()
     }
 
     /// Returns the same error as

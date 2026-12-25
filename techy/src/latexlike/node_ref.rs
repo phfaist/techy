@@ -118,6 +118,12 @@ impl<'t, LLL: LatexlikeLang, A> NodeRef<'t, LLL, A> {
     /// [`macro_name`](NodeRef::macro_name) and
     /// [`environment_name`](NodeRef::environment_name) for the other two invocation
     /// forms.
+    ///
+    /// A node that stands for arguments on their own, such as the value of an entry in a
+    /// key-value list, is recorded in the specials form without a trigger
+    /// ([`standalone_arguments_form`](super::standalone_arguments_form)). It answers
+    /// `Some("")`. Recognize it by its spec, a
+    /// [`StandaloneArgumentsSpec`](crate::core::specs::StandaloneArgumentsSpec).
     pub fn specials_name(&self) -> Option<&'t str> {
         if self.callable_type().is_some_and(|callable_type| callable_type.is_specials()) {
             self.name()

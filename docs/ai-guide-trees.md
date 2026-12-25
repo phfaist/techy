@@ -27,7 +27,7 @@ The closed [`NodeKind`](crate::core::node::NodeKind):
 |---|---|---|
 | `Chars` | run of ordinary characters (incl. whitespace-only runs) | text |
 | `Group` | delimited group (`{…}`, `$…$`); children = contents | [`GroupData`](crate::core::node::GroupData): delimiters as written + group class |
-| `Callable` | macro/environment/specials invocation — one kind; the form is data, not a node class | [`CallableData`](crate::core::node::CallableData): name, invocation form, spec, parsed arguments, content regions, spelling facts |
+| `Callable` | macro/environment/specials invocation — one kind; the form is data, not a node class | [`CallableData`](crate::core::node::CallableData): name, invocation form, spec, parsed arguments, content regions, spelling facts. With an empty name: arguments on their own, such as a value in a [key-value list](#key-value-lists) |
 | `Comment` | a comment | start delimiter, text, trailing newline+indentation, each recorded |
 | `List` | plain sequence: tree root, environment body, multi-node argument value | — |
 
@@ -95,7 +95,9 @@ the argument-run readers
 mint a **new tree** (the input is frozen; boundary partials become fresh
 span-backed `Chars` nodes), so their segments are ordinary
 [`NodeSlice`](crate::core::node::NodeSlice) views and compose with every
-other tree consumer.
+other tree consumer. View:
+[`keyvals_argument`](crate::extract::keyvals_argument) reads a key-value list
+that the parser recorded, and copies nothing ([below](#key-value-lists)).
 
 Each producer ships three spellings: the bare name takes an
 annotation-minting callback (called once per staged output node with a part
@@ -148,6 +150,130 @@ assert_eq!(keyvals.get("label").unwrap().value_content().unwrap().source_text(),
            Some("fig,main"));
 ```
 
+### Key-value lists
+
+The argument's parser decides which reader applies:
+
+| Argument read by | Reader | Result |
+|---|---|---|
+| [`KeyValsArgumentParser`](crate::core::constructs::KeyValsArgumentParser) ([how to declare](crate::guide::ai_guide_definitions#key-value-arguments)) | [`keyvals_argument(node, index)`](crate::extract::keyvals_argument) | `Copy` view of the document's own nodes |
+| any other parser (codes `m`, `o`, …) | [`parse_keyval`](crate::extract::parse_keyval) on the content | a new tree of copies |
+
+**Never swap them.** No reader can verify which parser ran: `keyvals_argument`
+returns an ordinary `{…}` or `[…]` argument as a plain value, unsplit. An argument
+with content in no group (a single token) is `ExtractError::UnexpectedContent`.
+
+Shape of a recorded list, for `\plot[width = {5cm}, draft]`:
+
+```text
+Group "[" "]"            the list: NO class (`group_type()` is `None`)
+├─ Group "" ","          entry, no class; span "width = {5cm},"
+│  ├─ Group "" ""        key, no class: Chars "width"
+│  └─ Callable ""        value; spec: StandaloneArgumentsSpec; span " = {5cm}"
+│     ├─ Chars " "       argument 0, region: these four nodes; content: "5cm"
+│     ├─ Chars "="
+│     ├─ Chars " "
+│     └─ Group "{" "}"   Chars "5cm"
+└─ Group "" ""           last entry: no separator; span " draft"
+   ├─ Chars " "
+   └─ Group "" ""        key: Chars "draft"
+```
+
+- A **plain value** keeps the class of its delimiters on its group. The class is what
+  tells the two forms apart.
+- The **content** of a list argument is the entry groups; its delimiters are outside.
+- **Spans**: `entry.node()` includes surrounding whitespace, comments, and the closing
+  separator; `value.node()` includes the key-value separator. For text, use
+  `key_node()` and `value.content()`.
+- `[a,,b]` has three children and two entries: a group with only whitespace, comments,
+  or nothing in it is no entry, and the views skip it.
+
+Reading: `keyvals_argument` returns `Ok(None)` (absent argument, or a provided one
+whose content is empty and in no group: no key-value argument was written),
+[`KeyValsArgument::List`](crate::extract::KeyValsArgument), or `Plain(content)`
+(only for a parser with the plain form).
+[`ParsedKeyVals`](crate::extract::ParsedKeyVals) has `iter()` (source order,
+repeated keys kept), `len()`, `entry(i)`, and `get(key)` (the **last** entry of
+that key). Per [entry](crate::extract::ParsedKeyValEntry): `key()` is `Err` for a
+key that contains a callable, without affecting the other entries; `value()`:
+
+| Source | `value()` | `content()` |
+|---|---|---|
+| `draft` | `None` | — |
+| `draft=` | `Some` | `Some`, empty |
+| `mark=`, whose own parser finds nothing | `Some` | `Some`, empty |
+
+**A value that is itself a key-value argument** is read with
+`keyvals_argument(value.node(), 0)`. If its parser found no list (`style=`), the
+result is `Ok(None)`; `style={}` is a list without entries.
+
+**What the reader refuses**, as
+[`ExtractError::UnexpectedContent`](crate::extract::ExtractError::UnexpectedContent)
+naming the first misfit: a child of the list that is not an entry group; an entry
+whose first node, whitespace and comments aside, is not a key group; a node other than
+a value next to the key. Nodes after a value are not checked.
+[`parsed_keyvals(group)`](crate::extract::parsed_keyvals) applies the same rules from
+the list's group node and refuses a group with a class. It never compares characters
+with a separator.
+
+```rust
+use std::sync::Arc;
+use techy::core::constructs::{KeyValsArgumentParser, KeyValsSyntax, KeyValsValueGroup};
+use techy::core::specs::{ArgumentSpec, Package};
+use techy::core::{Language, ParsingState};
+use techy::error::Recovery;
+use techy::extract::{keyvals_argument, KeyValsArgument};
+use techy::latexlike::{
+    standalone_arguments_form, CallableType, GroupType, Latexlike, LatexlikeDriver, MacroSpec,
+};
+
+let list = || {
+    KeyValsArgumentParser::new(
+        GroupType::Content,
+        KeyValsSyntax::new(KeyValsValueGroup::Class(GroupType::Content)),
+    )
+    .with_standalone_arguments_form(standalone_arguments_form())
+};
+let options = list().with_key("style", Arc::new(ArgumentSpec::new(list(), "style")));
+let mut package: Package<Latexlike> = Package::new("mydefs");
+package.insert(
+    CallableType::Macro,
+    "plot",
+    MacroSpec::new(vec![Arc::new(ArgumentSpec::new(options, "options"))]),
+);
+let language: Language<Latexlike> = Language::new(
+    LatexlikeDriver::new(Recovery::Strict),
+    ParsingState::lang_initial_with_packages([package]).expect("seed state"),
+);
+let result = language.parse(r"\plot{style={color=red, bold}, note=, colour=x}").unwrap();
+let plot = result.tree.root().child(0).unwrap();
+let Some(KeyValsArgument::List(options)) = keyvals_argument(plot, 0).unwrap() else {
+    panic!("this argument is a list")
+};
+let mut unknown = Vec::new();
+for entry in options.iter() {
+    match &*entry.key().unwrap() {
+        "style" => {
+            let value = entry.value().unwrap();
+            let Some(KeyValsArgument::List(style)) = keyvals_argument(value.node(), 0).unwrap()
+            else {
+                panic!("this value is a list")
+            };
+            let color = style.get("color").unwrap().value().unwrap();
+            assert_eq!(color.content().unwrap().source_text(), Some("red"));
+        }
+        "note" => assert!(entry.value().unwrap().content().unwrap().is_empty()),
+        _ => unknown.push(entry.key_node().span_content()), // the parser accepts every key
+    }
+}
+assert_eq!(unknown, ["colour"]);
+```
+
+Whole-tree passes meet these nodes too. A value node answers `Some("")` to
+[`name()`](crate::core::node::NodeRef::name) and
+[`specials_name()`](crate::core::node::NodeRef::specials_name); recognize it by
+its spec type ([test function](crate::guide::ai_guide_custom_lang#arguments-on-their-own)).
+
 ## Traversing: `techy::visit`
 
 [`TreeWalker`](crate::visit::TreeWalker) drives a
@@ -193,7 +319,16 @@ the remedy is an explicit `Emit` takeover
 ([`restage_invocation`](crate::transform::RestageContext::restage_invocation)).
 Context ops accept nodes from **any** tree — the supported route for
 assembling a tree from pieces of several others. Descent is structural,
-never role-conditional.
+never role-conditional. The designated content of a
+[key-value argument](#key-value-lists) is the nodes inside its group, so
+[`restage_argument_with_content`](crate::transform::RestageContext::restage_argument_with_content)
+keeps the `[…]`. For a list, the new content must be **entry groups**: bare characters
+(`a, b`) make `keyvals_argument` fail. Every entry carries its separator as its closing
+delimiter; the last one has none unless the list ends with a separator (`[a,]`). So
+dropping an entry is safe, but appending one requires a separator on the former last
+entry. To change one value, replace the content
+of argument `0` of its value node; the `=` stays. Dropping the value node leaves a bare
+key.
 
 ## Recomposing: `techy::recompose`
 
@@ -293,7 +428,7 @@ assert_eq!(stripped, "one two {three}");
 
 | Goal | Tool |
 |---|---|
-| text out of an argument or list | [`extract`](crate::extract) |
+| text out of an argument or list; entries of a key-value argument | [`extract`](crate::extract) |
 | flat query / scan | [`descendants()`](crate::core::node::NodeRef::descendants) |
 | structure-aware analysis pass | [`visit::TreeWalker`](crate::visit::TreeWalker) |
 | change the document | [`transform::TreeRestager`](crate::transform::TreeRestager), then [`TreeRecomposer`](crate::recompose::TreeRecomposer) with [`source_recomposer`](crate::latexlike::source_recomposer) |

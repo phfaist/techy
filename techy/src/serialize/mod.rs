@@ -412,6 +412,22 @@
 //! providers are written in full (their definitions as spec positions), the error spec
 //! and the preset's simple specs (`\begin`, `\end`, the paragraph break, `\input`) in
 //! self-contained forms (a stamped `\begin` or `\input` spec goes by identity too).
+//!
+//! A [`StandaloneArgumentsSpec`](crate::core::specs::StandaloneArgumentsSpec) — the spec of
+//! the value of a key in a key-value list — is created by the parser that records the
+//! value, so no provider holds it. It is written through its owner, the callable spec whose
+//! arguments were being parsed: the position of the owner's entry, plus one value per
+//! argument spec, which the owner writes and resolves. Each argument spec therefore reads
+//! back as the very instance that the owner on the reading side, or a parser of the owner's
+//! arguments, holds.
+//! The owner's methods are
+//! [`serialize_owned_argument_spec`](crate::core::specs::CallableSpec::serialize_owned_argument_spec)
+//! and [`deserialize_owned_argument_spec`](crate::core::specs::CallableSpec::deserialize_owned_argument_spec),
+//! the parser's
+//! [`serialize_nested_argument_spec`](crate::core::constructs::ArgumentParser::serialize_nested_argument_spec)
+//! and [`deserialize_nested_argument_spec`](crate::core::constructs::ArgumentParser::deserialize_nested_argument_spec).
+//! Only a callable spec or a parser that brings argument specs of its own overrides them.
+//!
 //! The readers of the crate's own forms are registered with
 //! [`register_core_readers`]; a language's own helper calls it and adds its own (the
 //! preset's [`latexlike::serialize::register`](crate::latexlike::serialize::register)).
@@ -463,19 +479,31 @@
 //!
 //! - [`SerializeError`], the write side: a type's own failure, wrapped with the table
 //!   and node it happened in; a reference cycle; a spec without a provenance stamp; an
-//!   argument spec the default rule cannot serialize; a value nesting too deep.
+//!   argument spec the default rule cannot serialize; arguments on their own without an
+//!   owner, or with an argument spec that the owner cannot identify; a value nesting too
+//!   deep.
 //! - [`DeserializeError`], the read side: every validation failure, naming what failed —
 //!   a malformed value, an index out of range or into the wrong table, an unknown
 //!   identifier, a version or profile mismatch, a segment out of order, a missing
-//!   provider or definition, a span outside its source, a digest mismatch, and so on.
+//!   provider, definition, or argument spec, a span outside its source, a digest mismatch, and so on.
 //! - [`RegistrationError`], setting a session up: duplicate table names or identifiers,
 //!   a handle of another session.
 //! - [`SerialValueError`], converting plain data to or from a `SerialValue`: the
 //!   bridge's policy errors and shape mismatches, and the nesting bound.
 //!
 //! Every value read is bounded in nesting depth ([`SerialValue::MAX_NESTING_DEPTH`],
-//! checked before any value is walked), and every nested call is bounded in descent, so
-//! that no input — malformed or malicious — can exhaust the stack.
+//! checked before any value is walked), and every nested call is bounded in descent.
+//! Neither bound limits a chain of entries in which each entry refers to an earlier one:
+//! each entry is read in its own turn, no read is nested in another, and the serialized
+//! data decides the length of the chain. The objects read from such a chain hold one
+//! another. The crate's own types that form such chains release them one object after
+//! the other, never each object inside the release of the one that holds it: a
+//! [`Source`](crate::source::Source) does so for its provenance chain, and a
+//! [`StandaloneArgumentsSpec`](crate::core::specs::StandaloneArgumentsSpec) for a chain
+//! of owners that are such specs themselves. So no input — malformed or malicious — can
+//! exhaust the stack through the crate's own types. A type that an implementer adds, and
+//! that can hold another object of its own kind, needs the same care: the session does
+//! not bound the length of such a chain.
 //!
 //! No public item of this module panics on serialized input, or on any object the
 //! parser or the node builder produced. The one panic reachable through it is the

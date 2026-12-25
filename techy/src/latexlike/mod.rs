@@ -140,8 +140,8 @@ pub use environments::{
 };
 pub use input::{input_macro_spec, InputMacroSpec, NoReferenceArgumentError};
 pub use invocation_syntax::{
-    EnvironmentSyntax, EnvironmentSyntaxError, InvocationSyntaxData,
-    StdEnvironmentSideSyntax, StdEnvironmentSyntax,
+    standalone_arguments_form, EnvironmentSyntax, EnvironmentSyntaxError,
+    InvocationSyntaxData, StdEnvironmentSideSyntax, StdEnvironmentSyntax,
 };
 pub use lang::{
     LatexlikeCallableType, LatexlikeEvent, LatexlikeGroupType, LatexlikeInvocationSyntax,

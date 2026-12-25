@@ -30,7 +30,7 @@ use crate::serialize::{
     StandardTableReading, TreeSerialization,
 };
 use crate::source::MapResolver;
-use crate::spec::{CallableSpec, StdCallableSpec};
+use crate::spec::{CallableSpec, StandaloneArgumentsSpec, StdCallableSpec};
 use crate::state::{ParsingState, ParsingStateDelta};
 
 use super::minidefs::minilatex_package;
@@ -41,6 +41,8 @@ use super::{
     EndSpec, EnvironmentSpec, InputMacroSpec, Latexlike, LatexlikeDriver, MacroSpec, Mode,
     ParagraphBreakSpec, ParagraphBreakStyle, SpecialsSpec, VerbatimBehavior,
 };
+
+mod standalone_arguments;
 
 // --- fixtures ---------------------------------------------------------------------------
 

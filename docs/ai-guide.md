@@ -28,16 +28,16 @@ innermost-first, and can change mid-parse.
 |---|---|---|
 | [`techy::source`](crate::source) | source model | [`Source`](crate::source::Source), [`Span`](crate::source::Span), [`SourceSpan`](crate::source::SourceSpan), [`SourceProvenance`](crate::source::SourceProvenance), [`SourceResolver`](crate::source::SourceResolver), [`MapResolver`](crate::source::MapResolver), [`LineIndexCache`](crate::source::LineIndexCache) |
 | [`techy::error`](crate::error) | diagnostics | [`Diagnostic`](crate::error::Diagnostic), [`Diagnostics`](crate::error::Diagnostics), [`ParseError`](crate::error::ParseError), [`Severity`](crate::error::Severity), [`Recovery`](crate::error::Recovery), [`DiagnosticInfo`](crate::error::DiagnosticInfo) |
-| [`techy::extract`](crate::extract) | text extraction over parsed trees | [`content_as_chars`](crate::extract::content_as_chars), [`split_at_chars`](crate::extract::split_at_chars), [`parse_keyval`](crate::extract::parse_keyval) |
+| [`techy::extract`](crate::extract) | text extraction over parsed trees | [`content_as_chars`](crate::extract::content_as_chars), [`split_at_chars`](crate::extract::split_at_chars), [`parse_keyval`](crate::extract::parse_keyval), [`keyvals_argument`](crate::extract::keyvals_argument) |
 | [`techy::visit`](crate::visit) | read-only structural traversal | [`TreeWalker`](crate::visit::TreeWalker), [`NodeVisitor`](crate::visit::NodeVisitor), [`VisitFlow`](crate::visit::VisitFlow) |
 | [`techy::transform`](crate::transform) | tree→tree transformation | [`TreeRestager`](crate::transform::TreeRestager), [`RestageVisitor`](crate::transform::RestageVisitor), [`Restage`](crate::transform::Restage), [`RestageContext`](crate::transform::RestageContext) |
 | [`techy::recompose`](crate::recompose) | tree→value recomposition | [`TreeRecomposer`](crate::recompose::TreeRecomposer), [`Recomposer`](crate::recompose::Recomposer), [`Recompose`](crate::recompose::Recompose) |
 | [`techy::core`](crate::core) | machinery hub: language contract, state, engine | [`Lang`](crate::core::Lang), [`ParsingState`](crate::core::ParsingState), [`ParsingStateDelta`](crate::core::ParsingStateDelta), [`Language`](crate::core::Language), [`ParseDriver`](crate::core::ParseDriver), [`ParseResult`](crate::core::ParseResult), [`TrivialLang`](crate::core::TrivialLang) |
 | [`techy::core::token`](crate::core::token) | the tokenization library | [`Tokenization`](crate::core::token::Tokenization), [`StdTokenization`](crate::core::token::StdTokenization), [`TokenReader`](crate::core::token::TokenReader), [`StdTokenReader`](crate::core::token::StdTokenReader), [`TokenKind`](crate::core::token::TokenKind), [`TokenRules`](crate::core::token::TokenRules), [`TokenRulesOverrides`](crate::core::token::TokenRulesOverrides), [`TokenError`](crate::core::token::TokenError) |
-| [`techy::core::specs`](crate::core::specs) | defining callables | [`CallableSpec`](crate::core::specs::CallableSpec), [`ArgumentSpec`](crate::core::specs::ArgumentSpec), [`SpecsProvider`](crate::core::specs::SpecsProvider), [`Package`](crate::core::specs::Package), [`Scope`](crate::core::specs::Scope) |
-| [`techy::core::constructs`](crate::core::constructs) | construct parsing | [`ConstructParser`](crate::core::constructs::ConstructParser), [`ParseContext`](crate::core::constructs::ParseContext), [`ArgumentParser`](crate::core::constructs::ArgumentParser), the standard parsers + their diagnostic conditions |
+| [`techy::core::specs`](crate::core::specs) | defining callables | [`CallableSpec`](crate::core::specs::CallableSpec), [`ArgumentSpec`](crate::core::specs::ArgumentSpec), [`StandaloneArgumentsSpec`](crate::core::specs::StandaloneArgumentsSpec), [`SpecsProvider`](crate::core::specs::SpecsProvider), [`Package`](crate::core::specs::Package), [`Scope`](crate::core::specs::Scope) |
+| [`techy::core::constructs`](crate::core::constructs) | construct parsing | [`ConstructParser`](crate::core::constructs::ConstructParser), [`ParseContext`](crate::core::constructs::ParseContext), [`ArgumentParser`](crate::core::constructs::ArgumentParser), [`KeyValsArgumentParser`](crate::core::constructs::KeyValsArgumentParser), the standard parsers + their diagnostic conditions |
 | [`techy::core::node`](crate::core::node) | the node tree | [`NodeTree`](crate::core::node::NodeTree), [`NodeKind`](crate::core::node::NodeKind), [`NodeRef`](crate::core::node::NodeRef), [`NodeSlice`](crate::core::node::NodeSlice), [`GroupData`](crate::core::node::GroupData), [`CallableData`](crate::core::node::CallableData), [`NodeTreeBuilder`](crate::core::node::NodeTreeBuilder) |
-| [`techy::latexlike`](crate::latexlike) | the LaTeX-behavior preset | [`Latexlike`](crate::latexlike::Latexlike), [`LatexlikeDriver`](crate::latexlike::LatexlikeDriver), [`MacroSpec`](crate::latexlike::MacroSpec), [`EnvironmentSpec`](crate::latexlike::EnvironmentSpec), [`SpecialsSpec`](crate::latexlike::SpecialsSpec), [`argument_specs`](crate::latexlike::argument_specs), [`source_recomposer`](crate::latexlike::source_recomposer), [`minidefs`](crate::latexlike::minidefs), [`input_macro_spec`](crate::latexlike::input_macro_spec) |
+| [`techy::latexlike`](crate::latexlike) | the LaTeX-behavior preset | [`Latexlike`](crate::latexlike::Latexlike), [`LatexlikeDriver`](crate::latexlike::LatexlikeDriver), [`MacroSpec`](crate::latexlike::MacroSpec), [`EnvironmentSpec`](crate::latexlike::EnvironmentSpec), [`SpecialsSpec`](crate::latexlike::SpecialsSpec), [`argument_specs`](crate::latexlike::argument_specs), [`standalone_arguments_form`](crate::latexlike::standalone_arguments_form), [`source_recomposer`](crate::latexlike::source_recomposer), [`minidefs`](crate::latexlike::minidefs), [`input_macro_spec`](crate::latexlike::input_macro_spec) |
 
 Every item has exactly one canonical public path (the paths above).
 
@@ -205,6 +205,16 @@ One line each; the pointer has the detail.
 - **`m` swallows a sibling expression when the `{…}` group is missing**
   (TeX fallback, undiagnosed); `BracedOnly` turns it off →
   [definitions § Argument codes](crate::guide::ai_guide_definitions#argument-codes).
+- **In a key-value list, a value parser with that fallback reads the entry
+  separator** (`[title=, draft]`): use `BracedOnly`, not `m` →
+  [definitions § Key-value arguments](crate::guide::ai_guide_definitions#key-value-arguments).
+- **Two readers for `key=value`, not interchangeable**: `keyvals_argument`
+  for an argument that `KeyValsArgumentParser` read, `parse_keyval` for
+  ordinary content →
+  [node trees § Key-value lists](crate::guide::ai_guide_trees#key-value-lists).
+- **`name()` can be `Some("")`**: the node of a value in a key-value list is a
+  callable without a name; recognize it by its spec type →
+  [custom languages § Arguments on their own](crate::guide::ai_guide_custom_lang#arguments-on-their-own).
 - **No spec-type/callable-type cross-check at registration** — use the
   `define_macro`/`define_environment` one-liners →
   [definitions § Traps](crate::guide::ai_guide_definitions#traps).
@@ -256,7 +266,7 @@ Sub-chapters (load the one matching the task):
 
 | Task | Sub-chapter |
 |---|---|
-| define macros/environments/specials, argument codes, packages, scopes, `\input` | [AI guide: definitions](crate::guide::ai_guide_definitions) |
+| define macros/environments/specials, argument codes, key-value arguments, packages, scopes, `\input` | [AI guide: definitions](crate::guide::ai_guide_definitions) |
 | read/navigate trees; extract, visit, transform, recompose | [AI guide: node trees](crate::guide::ai_guide_trees) |
 | implement a `Lang`, driver, token rules, construct parsers | [AI guide: custom languages](crate::guide::ai_guide_custom_lang) |
 | bindings, threading, multi-source, tooling positions, `no_std`, streaming | [AI guide: embedding](crate::guide::ai_guide_embedding) |

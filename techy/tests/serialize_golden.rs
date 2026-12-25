@@ -1,5 +1,5 @@
 //! Golden files of the serialized form (cargo feature `serde`): pinned canonical
-//! renderings of three small streams under `tests/golden/serialize/`, so that any
+//! renderings of four small streams under `tests/golden/serialize/`, so that any
 //! change to the wire form — a key name, an ordering, an entry shape, the sharing
 //! between entries — shows up as a readable diff of a checked-in file, and so that
 //! the rendering is pinned across processes and machines (determinism; cf. [§dd-dr:serialize-sessions-segments]).
@@ -36,13 +36,19 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use techy::core::constructs::{
+    KeyValsArgumentParser, KeyValsSyntax, KeyValsValueGroup, MarkerArgumentParser,
+};
 use techy::core::node::display_tree;
-use techy::core::specs::{Package, SpecsProvider};
+use techy::core::specs::{ArgumentSpec, Package, SpecsProvider};
+use techy::core::token::GroupRule;
 use techy::core::{Language, ParseResult, ParsingState};
 use techy::error::{Diagnostics, Recovery};
 use techy::latexlike::minidefs::{self, minilatex_package};
 use techy::latexlike::serialize::{register, register_package_recipes};
-use techy::latexlike::{Latexlike, LatexlikeDriver};
+use techy::latexlike::{
+    standalone_arguments_form, CallableType, GroupType, Latexlike, LatexlikeDriver, MacroSpec,
+};
 use techy::serialize::{
     KnownProviders, ParseResultSerialization, SerdeSession, Segment, StandardTableInterning,
     SerialValue, StandardTableReading, TableId,
@@ -368,4 +374,52 @@ fn golden_read_then_append_stream() {
     // was appended by another session, whose parse holds its own state objects.
     assert!(Arc::ptr_eq(back[0].tree.root().parsing_state(), back[1].tree.root().parsing_state()));
     assert!(!Arc::ptr_eq(back[0].tree.root().parsing_state(), back[2].tree.root().parsing_state()));
+}
+
+// --- (iv) key-value arguments ---------------------------------------------------------------------
+
+/// A key-value argument: the specs of its values
+/// (`core.standalone-arguments-spec` entries), which refer to their argument specs through
+/// the callable that owns them. The values cover a key of the list, a key without a spec of
+/// its own, and both of these in a list that is itself a value.
+#[test]
+fn golden_key_value_arguments() {
+    fn list() -> KeyValsArgumentParser<Latexlike> {
+        let brackets = GroupRule { group_type: GroupType::Content, open: "[".into(), close: "]".into() };
+        KeyValsArgumentParser::any_of(
+            [Arc::new(brackets)],
+            KeyValsSyntax::new(KeyValsValueGroup::Class(GroupType::Content)),
+        )
+        .with_standalone_arguments_form(standalone_arguments_form())
+    }
+    let mark = || Arc::new(ArgumentSpec::new(MarkerArgumentParser::new("*"), "mark"));
+    let style = Arc::new(ArgumentSpec::new(list().with_key("dash", mark()), "style"));
+    let options = ArgumentSpec::new(list().with_key("mark", mark()).with_key("style", style), "options");
+    let defs: Arc<dyn SpecsProvider<Latexlike>> = Package::<Latexlike>::new_shared("d", |package| {
+        let provenance = package.provenance_for(CallableType::Macro, "plot").unwrap();
+        let plot = MacroSpec::new(vec![Arc::new(options)]).with_provenance(provenance);
+        package.insert(CallableType::Macro, "plot", plot);
+    });
+    let language = language([defs]);
+    let result = parse(&language, "\\plot[mark=*, x=1, style=[dash=*, y=2], z]");
+    assert!(result.diagnostics.is_empty());
+    let mut writer = session(&language);
+    let segment = emit(&mut writer, &result);
+
+    let golden = check_golden("key_value_arguments.json", std::slice::from_ref(&segment));
+
+    // The golden segment reads back, with the argument specs that the parse used.
+    let mut reader = session(&language);
+    let main = reader.push_segment(golden.into_iter().next().unwrap()).unwrap();
+    let back = main_parse_result(&mut reader, main);
+    assert_eq!(display_tree(back.tree.root()), display_tree(result.tree.root()));
+    let mut compared = 0;
+    for (original, rebuilt) in result.tree.root().descendants().zip(back.tree.root().descendants()) {
+        let (Some(original), Some(rebuilt)) = (original.arguments(), rebuilt.arguments()) else { continue };
+        for (original, rebuilt) in original.iter().zip(rebuilt.iter()) {
+            assert!(Arc::ptr_eq(&original.spec, &rebuilt.spec));
+            compared += 1;
+        }
+    }
+    assert_eq!(compared, 6);
 }

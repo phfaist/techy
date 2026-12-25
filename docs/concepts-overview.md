@@ -127,6 +127,12 @@ shipped argument-parser implementations) lives in
 [`core::constructs`](crate::core::constructs). Specs are `Send + Sync` by
 contract: they are stored in parsed trees.
 
+Arguments can also be recorded *on their own*, with no invocation in front of
+them: the value of a key in a key-value list is one. They are a callable node with
+an empty name, whose spec is a
+[`StandaloneArgumentsSpec`](crate::core::specs::StandaloneArgumentsSpec); see
+[Defining a custom language](crate::guide::custom_lang#arguments-on-their-own).
+
 ## Scopes and packages
 
 Definitions are served by [`SpecsProvider`](crate::core::specs::SpecsProvider)s

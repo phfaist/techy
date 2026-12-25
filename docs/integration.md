@@ -53,9 +53,10 @@ wrapper, and a running walk is not something to hand to another thread.
 **Match `Severity` exhaustively.** [`Severity`](crate::error::Severity) is
 a three-variant exhaustive enum (`Note < Warning < Error` by its derived
 ordering, for threshold filtering) — a binding can map it exhaustively, with
-no wildcard arm hiding future variants. Its documentation notes the core
-parser currently emits only `Error`; `Note` and `Warning` exist for presets
-and embedders, so map all three.
+no wildcard arm hiding future variants. Reported problems are `Error`. The
+core parser also records a few `Warning`s that never abort a parse, such as
+[`SeparatorReadAsSpecials`](crate::core::constructs::SeparatorReadAsSpecials),
+and presets and embedders may use all three, so map all three.
 
 **Synthesizing nodes after the parse.** Post-parse processing that
 fabricates nodes (a transform inserting material the source never had) must

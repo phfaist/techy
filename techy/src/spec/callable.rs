@@ -1,5 +1,6 @@
 //! [`CallableSpec`]: the behavior of anything invocable from the token stream; plus the
-//! standard declarative implementation [`StdCallableSpec`].
+//! standard declarative implementation [`StdCallableSpec`], and
+//! [`StandaloneArgumentsSpec`], the spec of arguments recorded on their own.
 //!
 //! The invocation-form identifier is [`Lang::CallableTypeId`] — a closed per-language
 //! type.
@@ -12,14 +13,20 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt;
 
-use crate::constructs::{ConstructParser, FromInvocation, Invocation, StdInvocationParser};
+use crate::constructs::{
+    ConstructParser, ConstructParserResult, FromInvocation, ImplementationErrorKind, Invocation,
+    ParseContext, StdInvocationParser,
+};
+use crate::error::ParseError;
 use crate::node::BuildId;
+use crate::serialize::wire::specs::{WireNestedInArgument, WireOwnedArgumentSpec};
+use crate::serialize::wire::{FromSerialValue, ToSerialValue};
 use crate::serialize::{
     DeserializeContext, DeserializeError, SerialValue, SerializableLang, SerializableObject,
     SerializeContext, SerializeError,
 };
 use crate::scopes::SpecProvenance;
-use crate::state::Lang;
+use crate::state::{Lang, ParsingStateDelta};
 
 use super::structure::ArgumentSpec;
 
@@ -100,13 +107,19 @@ pub enum FrameRole {
 /// serialization adds the one-line empty impl
 /// (`impl<L: Lang> SerializableObject<L> for MySpec<L> {}`) and nothing else, while a
 /// participating type overrides
-/// [`serialize_object`](SerializableObject::serialize_object). The two argument-spec
-/// methods below ([`serialize_argument_spec`] and [`deserialize_argument_spec`]) belong
-/// to the same capability. All of it is callable only for a language that implements
-/// [`SerializableLang`]; for any other language these methods cannot be called.
+/// [`serialize_object`](SerializableObject::serialize_object). The argument-spec
+/// methods below belong to the same capability: [`serialize_argument_spec`] and
+/// [`deserialize_argument_spec`] for the arguments of this callable, and
+/// [`serialize_owned_argument_spec`] and [`deserialize_owned_argument_spec`] for arguments
+/// recorded on their own inside them, such as the values of a key-value list. Their
+/// defaults suffice for a callable whose arguments are the declared ones. All of it is
+/// callable only for a language that implements [`SerializableLang`]; for any other
+/// language these methods cannot be called.
 ///
 /// [`serialize_argument_spec`]: CallableSpec::serialize_argument_spec
 /// [`deserialize_argument_spec`]: CallableSpec::deserialize_argument_spec
+/// [`serialize_owned_argument_spec`]: CallableSpec::serialize_owned_argument_spec
+/// [`deserialize_owned_argument_spec`]: CallableSpec::deserialize_owned_argument_spec
 pub trait CallableSpec<L: Lang>: fmt::Debug + Send + Sync + Any + SerializableObject<L> {
     /// The declarative argument structure of an invocation, in invocation order.
     /// Default: no arguments.
@@ -218,8 +231,8 @@ pub trait CallableSpec<L: Lang>: fmt::Debug + Send + Sync + Any + SerializableOb
     /// stored by the spec type. Reading it through the `Arc<dyn CallableSpec<L>>` a
     /// node holds needs no downcast to the concrete spec type.
     ///
-    /// The default is `None`. A spec type that records a stamp — every shipped spec
-    /// type does, through its `with_provenance` builder — returns it from here. This is
+    /// The default is `None`. A spec type that records a stamp — the shipped spec types
+    /// with a `with_provenance` builder do — returns it from here. This is
     /// a reading accessor only: serialization by identity reads the stamp inside the
     /// type's own [`SerializableObject`] implementation.
     fn provenance(&self) -> Option<&SpecProvenance<L>> {
@@ -313,6 +326,105 @@ pub trait CallableSpec<L: Lang>: fmt::Debug + Send + Sync + Any + SerializableOb
             index,
             count: declared.len(),
         })
+    }
+
+    /// Serializes a reference to an argument spec that a [`StandaloneArgumentsSpec`] with
+    /// this spec as its [`owner`](StandaloneArgumentsSpec::owner) holds, so that
+    /// [`deserialize_owned_argument_spec`](CallableSpec::deserialize_owned_argument_spec)
+    /// can find the same argument spec again.
+    ///
+    /// A `StandaloneArgumentsSpec` is serialized as a reference to its owner and one value
+    /// from this method for each of its argument specs.
+    ///
+    /// **The default** finds two kinds of argument specs, by identity ([`Arc::ptr_eq`]): one
+    /// that this spec declares ([`arguments`](CallableSpec::arguments)), and one that the
+    /// parser of a declared argument identifies
+    /// ([`ArgumentParser::serialize_nested_argument_spec`](super::ArgumentParser::serialize_nested_argument_spec)),
+    /// such as the spec of a key in a key-value list.
+    ///
+    /// **When to override.** Override both methods only if this spec owns arguments whose
+    /// specs come from elsewhere. An example is a construct parser that names this spec as
+    /// the owner
+    /// ([`ParseContext::with_arguments_owner`](crate::core::constructs::ParseContext::with_arguments_owner))
+    /// and reads with argument specs that this spec holds, but does not declare. Return a
+    /// value that names the argument spec, such as its position in a table of this spec. The
+    /// value does not describe the argument spec: the spec in the reading program returns its
+    /// own argument spec for this name. If only the argument parser is your own, override the
+    /// two methods of the parser instead.
+    ///
+    /// The owner must itself be serializable
+    /// ([`serialize_object`](SerializableObject::serialize_object)), because a reference to it
+    /// is written as well.
+    ///
+    /// # Errors
+    ///
+    /// The default returns [`SerializeError::UnidentifiedArgumentSpec`] if it finds
+    /// `argument_spec` in neither place, and the errors of the argument parsers. An override
+    /// returns the same error for an argument spec that it does not know.
+    fn serialize_owned_argument_spec(
+        &self,
+        argument_spec: &Arc<ArgumentSpec<L>>,
+        cx: &mut SerializeContext<'_, L>,
+    ) -> Result<SerialValue, SerializeError>
+    where
+        L: SerializableLang,
+    {
+        let declared = self.arguments();
+        if let Some(argument) = declared.iter().position(|spec| Arc::ptr_eq(spec, argument_spec)) {
+            return Ok(WireOwnedArgumentSpec::Declared(argument).to_serial_value()?);
+        }
+        for (argument, spec) in declared.iter().enumerate() {
+            if let Some(nested) = spec.parser.serialize_nested_argument_spec(argument_spec, cx)? {
+                let nested = WireNestedInArgument { argument, nested };
+                return Ok(WireOwnedArgumentSpec::Nested(nested).to_serial_value()?);
+            }
+        }
+        Err(SerializeError::UnidentifiedArgumentSpec {
+            name: argument_spec.name.as_deref().map(String::from),
+        })
+    }
+
+    /// Returns the argument spec that `value` refers to: the counterpart of
+    /// [`serialize_owned_argument_spec`](CallableSpec::serialize_owned_argument_spec), which
+    /// wrote `value`. It is called on the owner when a [`StandaloneArgumentsSpec`] is read.
+    ///
+    /// The default reads what the default of `serialize_owned_argument_spec` writes, and
+    /// returns the very `Arc` that this spec declares or that the parser of a declared
+    /// argument returns
+    /// ([`ArgumentParser::deserialize_nested_argument_spec`](super::ArgumentParser::deserialize_nested_argument_spec)).
+    /// A spec that overrides one of the two methods overrides both.
+    ///
+    /// # Errors
+    ///
+    /// `value` is untrusted input. The default returns [`DeserializeError::Value`] for a
+    /// value of the wrong form, [`DeserializeError::UnresolvedArgumentSpec`] for an index
+    /// beyond the declared arguments, and the errors of the argument parser. An override
+    /// returns an error for every value that it did not write.
+    fn deserialize_owned_argument_spec(
+        &self,
+        value: &SerialValue,
+        cx: &mut DeserializeContext<'_, L>,
+    ) -> Result<Arc<ArgumentSpec<L>>, DeserializeError>
+    where
+        L: SerializableLang,
+    {
+        let declared = self.arguments();
+        let argument_spec = |argument: usize| {
+            declared.get(argument).ok_or_else(|| DeserializeError::UnresolvedArgumentSpec {
+                detail: format!(
+                    "Missing argument #{} of the owner (the callable spec declares {} argument \
+                     specs)",
+                    argument.saturating_add(1),
+                    declared.len()
+                ),
+            })
+        };
+        match WireOwnedArgumentSpec::from_serial_value(value)? {
+            WireOwnedArgumentSpec::Declared(argument) => argument_spec(argument).cloned(),
+            WireOwnedArgumentSpec::Nested(WireNestedInArgument { argument, nested }) => {
+                argument_spec(argument)?.parser.deserialize_nested_argument_spec(&nested, cx)
+            }
+        }
     }
 }
 
@@ -485,5 +597,200 @@ impl<L: Lang> fmt::Debug for StdCallableSpec<L> {
             .field("arguments", &self.arguments)
             .field("provenance", &self.provenance)
             .finish()
+    }
+}
+
+/// The spec of a node that records arguments **on their own**, with no command or
+/// specials in front of them.
+///
+/// Some syntax has the shape of a callable's arguments without a callable: the value of
+/// a key in a key-value list, for instance, is read by an argument parser of its own.
+/// The parser that reads such syntax records it as a
+/// [`Callable`](crate::core::node::NodeKind::Callable) node with an empty name whose
+/// children are the nodes of its arguments, so that the arguments keep everything an
+/// argument of a command has: the argument spec, the nodes, the designated content, the
+/// ext. A `StandaloneArgumentsSpec` is the spec of that node. A program that walks the
+/// tree recognizes the node by the type of its spec, with a downcast (see
+/// [`CallableSpec`]).
+///
+/// The spec is created by the parser that stages the node. It holds two things:
+///
+/// - **The argument specs**, returned by [`arguments`](CallableSpec::arguments). The
+///   parsed argument at position `i` of the node is the one that the argument spec at
+///   position `i` declares.
+/// - **The owner** ([`owner`](StandaloneArgumentsSpec::owner)): the callable spec whose
+///   arguments were being parsed when the node was recorded, as
+///   [`ParseContext::arguments_owner`](crate::core::constructs::ParseContext::arguments_owner)
+///   returned it, or `None` when it returned none.
+///
+/// ```
+/// use std::sync::Arc;
+/// use techy::core::constructs::MarkerArgumentParser;
+/// use techy::core::specs::{
+///     ArgumentSpec, CallableSpec, StandaloneArgumentsSpec, StdCallableSpec,
+/// };
+/// use techy::latexlike::Latexlike;
+///
+/// // In a construct parser the owner is `cx.arguments_owner()`.
+/// let owner: Arc<dyn CallableSpec<Latexlike>> = Arc::new(StdCallableSpec::default());
+/// let value = Arc::new(ArgumentSpec::new(MarkerArgumentParser::new("*"), "value"));
+///
+/// let spec = StandaloneArgumentsSpec::new(Some(Arc::clone(&owner)), [Arc::clone(&value)]);
+/// assert!(Arc::ptr_eq(&spec.arguments()[0], &value));
+/// assert!(Arc::ptr_eq(spec.owner().unwrap(), &owner));
+/// ```
+///
+/// **It cannot be invoked.** No name in the document stands for this spec, so do not
+/// store it in a [`Package`](crate::core::specs::Package) or another provider. If a name
+/// does resolve to it, invoking that name stops the parse with an
+/// [`ImplementationError`](crate::core::constructs::ImplementationError) under every
+/// recovery policy. Where the name stands alone as the argument of another callable, the
+/// usual error for a callable without its arguments
+/// ([`ExpressionCallableRequiresContent`](crate::core::constructs::ExpressionCallableRequiresContent))
+/// can be reported instead.
+///
+/// **Serialization.** The spec is serialized through its owner: as a reference to the owner
+/// and, for each argument spec, a value by which the owner finds the argument spec again
+/// ([`CallableSpec::serialize_owned_argument_spec`]). The spec that is read back holds the
+/// very argument specs that the owner in the reading program returns for these values.
+///
+/// Nothing needs to be done if the argument specs are declared by the owner, or belong to a
+/// [`KeyValsArgumentParser`](crate::core::constructs::KeyValsArgumentParser) that reads one
+/// of the owner's arguments. An argument parser of your own that reads with argument specs of
+/// its own overrides
+/// [`ArgumentParser::serialize_nested_argument_spec`](super::ArgumentParser::serialize_nested_argument_spec)
+/// and its counterpart. An owner whose argument specs do not come from its declared arguments
+/// overrides [`serialize_owned_argument_spec`](CallableSpec::serialize_owned_argument_spec)
+/// and its counterpart.
+///
+/// Writing a spec without an owner reports
+/// [`SerializeError::MissingArgumentsOwner`](crate::serialize::SerializeError::MissingArgumentsOwner).
+/// The owner must be serializable as well, which for most spec types requires a provenance
+/// stamp ([`SpecProvenance`]).
+pub struct StandaloneArgumentsSpec<L: Lang> {
+    owner: Option<Arc<dyn CallableSpec<L>>>,
+    arguments: Vec<Arc<ArgumentSpec<L>>>,
+}
+
+impl<L: Lang> StandaloneArgumentsSpec<L> {
+    /// A spec with the given owner and argument specs, the latter in the order of the
+    /// node's parsed arguments.
+    ///
+    /// The argument specs pass as `Arc`s, and the spec keeps these very `Arc`s: the
+    /// [`ParsedArgument`](crate::core::node::ParsedArgument) records of the node hold
+    /// clones of them.
+    pub fn new(
+        owner: Option<Arc<dyn CallableSpec<L>>>,
+        arguments: impl IntoIterator<Item = Arc<ArgumentSpec<L>>>,
+    ) -> StandaloneArgumentsSpec<L> {
+        StandaloneArgumentsSpec { owner, arguments: arguments.into_iter().collect() }
+    }
+
+    /// The callable spec whose arguments were being parsed when the node was recorded,
+    /// or `None` when the arguments were recorded outside any argument.
+    pub fn owner(&self) -> Option<&Arc<dyn CallableSpec<L>>> {
+        self.owner.as_ref()
+    }
+}
+
+impl<L: Lang> CallableSpec<L> for StandaloneArgumentsSpec<L> {
+    fn arguments(&self) -> &[Arc<ArgumentSpec<L>>] {
+        &self.arguments
+    }
+
+    /// Returns a parser that always fails with an
+    /// [`ImplementationError`](crate::core::constructs::ImplementationError) at the
+    /// invocation: no invocation stands for this spec, so a name that resolves to it is a
+    /// fault of the program that stored it under that name.
+    fn make_invocation_parser<'a>(
+        &'a self,
+        invocation: Invocation<'a, L>,
+    ) -> Result<
+        Box<dyn ConstructParser<L, Output = BuildId> + 'a>,
+        ParseError<L::SourceOrigin>,
+    >
+    where
+        L::InvocationSyntax: FromInvocation<L>,
+    {
+        Ok(Box::new(MisplacedInvocationParser { invocation }))
+    }
+}
+
+/// The invocation parser of [`StandaloneArgumentsSpec`]: reports the misplaced spec, under
+/// every recovery policy.
+struct MisplacedInvocationParser<'a, L: Lang> {
+    invocation: Invocation<'a, L>,
+}
+
+impl<L: Lang> ConstructParser<L> for MisplacedInvocationParser<'_, L> {
+    type Output = BuildId;
+
+    fn parse(
+        &mut self,
+        cx: &mut ParseContext<'_, '_, L>,
+    ) -> ConstructParserResult<L, (BuildId, Option<Box<ParsingStateDelta<L>>>)> {
+        Err(cx.implementation_error_with_kind(
+            ImplementationErrorKind::MisconfiguredParser,
+            format!(
+                "Misconfigured spec ‘StandaloneArgumentsSpec’: it cannot be invoked, but \
+                 the name ‘{}’ resolves to it; do not store it in a provider",
+                self.invocation.name
+            ),
+            cx.tokens.source_span_of(self.invocation.token),
+        ))
+    }
+}
+
+// The `SerializableObject` impl lives in `crate::serialize::drivers::specs`, with the
+// other core spec types'.
+
+/// Releases a chain of owners, each the spec of arguments on their own as well, one after the
+/// other. Serialized data can contain such a chain of any length, and the default would
+/// release every owner inside the release of the one before it, down the stack.
+impl<L: Lang> Drop for StandaloneArgumentsSpec<L> {
+    fn drop(&mut self) {
+        let mut next = self.owner.take();
+        while let Some(mut owner) = next {
+            // An owner that is still in use elsewhere, or that is of another type, ends the
+            // chain; dropping `owner` is then all that remains to do.
+            next = Arc::get_mut(&mut owner).and_then(|owner| {
+                let owner: &mut dyn Any = owner;
+                owner.downcast_mut::<StandaloneArgumentsSpec<L>>()?.owner.take()
+            });
+        }
+    }
+}
+
+// Manual impls, as for `StdCallableSpec`.
+
+impl<L: Lang> Clone for StandaloneArgumentsSpec<L> {
+    fn clone(&self) -> Self {
+        StandaloneArgumentsSpec { owner: self.owner.clone(), arguments: self.arguments.clone() }
+    }
+}
+
+impl<L: Lang> fmt::Debug for StandaloneArgumentsSpec<L> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StandaloneArgumentsSpec")
+            .field("owner", &self.owner.as_deref().map(OwnerSummary))
+            .field("arguments", &self.arguments)
+            .finish()
+    }
+}
+
+/// The `Debug` form of a [`StandaloneArgumentsSpec`]'s owner: where the owner is defined
+/// and the names of its arguments. The owner's own `Debug` is not used: it dumps every
+/// argument parser of the callable, and an owner type that refers back to the standalone
+/// spec would never finish.
+struct OwnerSummary<'a, L: Lang>(&'a dyn CallableSpec<L>);
+
+impl<L: Lang> fmt::Debug for OwnerSummary<'_, L> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let argument_names: Vec<Option<&str>> =
+            self.0.arguments().iter().map(|argument| argument.name.as_deref()).collect();
+        f.debug_struct("CallableSpec")
+            .field("provenance", &self.0.provenance())
+            .field("argument_names", &argument_names)
+            .finish_non_exhaustive()
     }
 }
