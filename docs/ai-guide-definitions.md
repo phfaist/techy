@@ -175,6 +175,8 @@ assert!(options.get("draft").unwrap().value().is_none()); // bare key
 | [`KeyValsValueGroup::Class`](crate::core::constructs::KeyValsValueGroup::Class) / [`Rules`](crate::core::constructs::KeyValsValueGroup::Rules) | delimiters that protect a value (`title={a, b}`): `Class` = group rules that the state itself declares, so no protection where the state reads braces as characters; `Rules` = the list's own pairs, working under every state |
 | [`with_key`](crate::core::constructs::KeyValsArgumentParser::with_key) / [`with_unknown_key_value`](crate::core::constructs::KeyValsArgumentParser::with_unknown_key_value) | `Arc<ArgumentSpec>` for the value of one key / of every other key (default: the default value parser). Any argument parser works, another `KeyValsArgumentParser` included |
 | [`value_parser`](crate::core::constructs::KeyValsArgumentParser::value_parser) | the list's default value parser, to combine with a state delta |
+| [`with_content_state_delta`](crate::core::constructs::KeyValsArgumentParser::with_content_state_delta) | a state delta for everything between the delimiters of the list (commands and specials off: `\` and `~` are characters in keys, but `$` still opens a group and `%` a comment). The scan for the opening delimiter is not under it, unlike under the delta of the argument's spec; the delta of a value's spec is applied on top |
+| [`without_content_state_delta_in_nested_groups`](crate::core::constructs::KeyValsArgumentParser::without_content_state_delta_in_nested_groups) | groups nested in the list are read without that delta; arguments of callables and values with a parser of another type keep it |
 | [`with_plain_form(unwrap)`](crate::core::constructs::KeyValsArgumentParser::with_plain_form) | an argument with **no top-level separator** is a plain value: `[My tag]`. `[Hello, world]` stays a list of two keys; with `Some(GroupType::Content)`, `[{Hello, world}]` is the plain value `Hello, world`. Without the setting, `[My tag]` is a list with one key |
 | [`with_keys_as_plain_characters`](crate::core::constructs::KeyValsArgumentParser::with_keys_as_plain_characters) | a group, callable, or comment inside a key is [`KeyNotPlainCharacters`](crate::core::constructs::KeyNotPlainCharacters) |
 
@@ -196,7 +198,9 @@ Rules and pitfalls:
   complete value (`{a}`). To refuse them, check when reading the list. To make
   blank lines plain whitespace in either style, use
   [`ParagraphOverrides::disable`](crate::core::token::ParagraphOverrides::disable)
-  in the state delta of the *argument's* spec; it reaches inside `{…}`, too.
+  in the content state delta; it reaches inside `{…}`, too, unless
+  `without_content_state_delta_in_nested_groups` is set. In the state delta of the
+  *argument's* spec, it always does, and it also lets the list open after a blank line.
 - After a value, only whitespace and comments may precede the next entry
   separator; `[title={a} b]` is
   [`UnexpectedContentAfterValue`](crate::core::constructs::UnexpectedContentAfterValue).

@@ -333,6 +333,77 @@ A bare key and an empty value are different, and the tree keeps them apart:
 A value is also empty if the key has a parser of its own and that parser finds no
 argument, for instance `[mark=]` with an optional star as the value of `mark`.
 
+**The parsing state of the content.** A state delta on the argument's own spec
+covers the whole argument, including the whitespace and comments before the list. To
+change only how the content of the list is read, give the parser a *content state
+delta*
+([`with_content_state_delta`](crate::core::constructs::KeyValsArgumentParser::with_content_state_delta)).
+It applies between the delimiters of the list, and the state delta of a value comes on
+top of it. By default, groups nested in the list inherit it. Call
+[`without_content_state_delta_in_nested_groups`](crate::core::constructs::KeyValsArgumentParser::without_content_state_delta_in_nested_groups)
+to read them without it: a user can then put markup in braces into a list in which `\`
+is otherwise a character. This setting covers the groups in keys, in plain values, and in
+values that the default value parser reads. A value with a parser of another type, such as
+`BracedOnly` for `caption` above, and the arguments of a callable keep the delta, with the
+groups in them.
+
+The delta changes only what it names. In the example below, commands and specials are off,
+but `$` still opens a math group and `%` still begins a comment. To make them characters,
+too, set the group rules
+([`GroupOverrides::rules`](crate::core::token::GroupOverrides::rules)) to those that the
+list needs, and turn comments off
+([`CommentOverrides::disable`](crate::core::token::CommentOverrides::disable)).
+
+```rust
+use std::sync::Arc;
+use techy::core::constructs::{KeyValsArgumentParser, KeyValsSyntax, KeyValsValueGroup};
+use techy::core::specs::{ArgumentSpec, Package};
+use techy::core::token::{CommandOverrides, SpecialsOverrides, TokenRulesOverrides};
+use techy::core::{Language, ParsingState, ParsingStateDelta};
+use techy::error::Recovery;
+use techy::extract::{self, KeyValsArgument};
+use techy::latexlike::{CallableType, GroupType, Latexlike, LatexlikeDriver, MacroSpec};
+
+// `\cite{…}`: a list of keys, without values, in which `\` and `~` are characters.
+let keys = KeyValsArgumentParser::new(
+    GroupType::Content,
+    KeyValsSyntax {
+        key_value_separator: None,
+        ..KeyValsSyntax::new(KeyValsValueGroup::Class(GroupType::Content))
+    },
+)
+.with_content_state_delta(ParsingStateDelta::new().rules(TokenRulesOverrides {
+    commands: CommandOverrides::disable(),
+    specials: SpecialsOverrides::disable(),
+    ..TokenRulesOverrides::default()
+}))
+.without_content_state_delta_in_nested_groups();
+
+let mut package: Package<Latexlike> = Package::new("mydefs");
+package.define_macro("emph", ["m"]).unwrap();
+package.insert(
+    CallableType::Macro,
+    "cite",
+    MacroSpec::new(vec![Arc::new(ArgumentSpec::new(keys, "keys"))]),
+);
+let language: Language<Latexlike> = Language::new(
+    LatexlikeDriver::new(Recovery::Strict),
+    ParsingState::lang_initial_with_packages([package]).expect("seed state"),
+);
+
+let result = language.parse(r"\cite{doi:a\b~c, manual:{\emph{Title}, 2020}}").unwrap();
+let cite = result.tree.root().child(0).unwrap();
+let Some(KeyValsArgument::List(keys)) = extract::keyvals_argument(cite, 0).unwrap() else {
+    panic!("this argument is a list")
+};
+let keys: Vec<_> = keys.iter().collect();
+assert_eq!(keys.len(), 2);
+assert_eq!(keys[0].key().unwrap(), r"doi:a\b~c");
+// Characters, and then a group with a macro invocation in it.
+let braces = keys[1].key_nodes().get(1).unwrap();
+assert_eq!(braces.child(0).unwrap().macro_name(), Some("emph"));
+```
+
 **The plain form.** Some arguments take a list or simple content, like the tag in
 `\item[My tag]`. With
 [`with_plain_form`](crate::core::constructs::KeyValsArgumentParser::with_plain_form),
@@ -380,9 +451,12 @@ is a node, and so it is content of the key or value it stands in, and unexpected
 content after a complete value such as `{a}`. If your language does not allow
 paragraph breaks in a list, report them when you read the list. If blank lines
 should be plain whitespace in either style, turn the paragraph rules off in the
-state delta of the argument
+content state delta
 ([`ParagraphOverrides::disable`](crate::core::token::ParagraphOverrides::disable)).
-This covers the whole argument, including the inside of `{…}`.
+This covers the whole list, including the inside of `{…}`, unless
+`without_content_state_delta_in_nested_groups` is set. In the state delta of the
+argument's spec, it covers the inside of `{…}` in every case, and also lets the list open
+after a blank line.
 
 **The pitfall: a value parser with a single-expression fallback.** The parser of a
 value does not know the separators of the list. If `caption` above had the code

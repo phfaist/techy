@@ -979,7 +979,7 @@ returns (nodes, StopCause) — the caller interprets the ending.
     of the list is a plain value, with the nodes and the content designation of
     `OptionalGroupArgumentParser`. The list's group is staged by the parser itself, not by
     the driver's `make_group_parser`; the equality therefore holds for a driver that keeps
-    the standard group parser.
+    the standard group parser, and for a list without a content state delta.
   - *Values.* Right after the key-value separator, the parser of the key's `ArgumentSpec`
     runs under the interior state plus the spec's delta. `KeyValsValueArgumentParser` is
     the default: one group of the configured kind (`KeyValsValueGroup`), or plain content
@@ -988,6 +988,11 @@ returns (nodes, StopCause) — the caller interprets the ending.
     anything else is `UnexpectedContentAfterValue`, and the nodes up to the next entry
     separator stay in the entry. Specials that hide the entry separator at this place are
     both the warning and this error.
+  - *The content state* is the state that the match of the opening delimiter yields plus the
+    content state delta (`with_content_state_delta`), and the interior state derives from it;
+    the scan before the delimiter is not under this delta. With
+    `without_content_state_delta_in_nested_groups`, the groups that the list and its default
+    value parser open get as base the state derived in the same way without this delta.
   - *Trimming* moves the noise at the ends of keys and values out of them, and cuts a
     `Chars` node where whitespace is merged with other characters. In a language that
     obeys span tiling, owned text is never cut.

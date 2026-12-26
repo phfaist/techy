@@ -6496,6 +6496,14 @@ consumer after every rewrite, and cannot give a value a parser or a state of its
 - **The list stages its own group** (user, for now). `ParseDriver::make_group_parser` does
   not see it, so the plain form equals `OptionalGroupArgumentParser` only for a driver that
   keeps the standard group parser. This limit is documented; no driver needs more yet.
+- **The content can have a state of its own** (user; a later request of FLM, for a list of
+  targets read as characters). `with_content_state_delta` applies a delta once the opening
+  delimiter has matched. It is the state of the list: of keys, of what follows a value, and
+  the base of each value's own delta, which can turn a feature on again. The delta of the
+  argument's spec cannot do this, since it also covers the scan before the delimiter. Groups
+  nested in the list inherit the delta. `without_content_state_delta_in_nested_groups` reads
+  the groups that the list's own reading opens without it, as `CharsGroupArgumentParser`
+  does by default; arguments of callables and a value with another parser keep it.
 
 Rejected alternatives: *the plain form whenever no `=` occurs* (the request's rule) —
 commas read before the first `=` would have to be cut out of staged chars nodes once the

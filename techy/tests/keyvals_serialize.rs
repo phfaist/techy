@@ -13,8 +13,8 @@ use techy::core::constructs::{
 };
 use techy::core::node::{validate_tree, NodeKind, NodeRef};
 use techy::core::specs::{ArgumentSpec, CallableSpec, Package, SpecsProvider, StandaloneArgumentsSpec};
-use techy::core::token::GroupRule;
-use techy::core::{Language, ParseResult, ParsingState, StdDescentGuardInit};
+use techy::core::token::{CommandOverrides, GroupRule, TokenRulesOverrides};
+use techy::core::{Language, ParseResult, ParsingState, ParsingStateDelta, StdDescentGuardInit};
 use techy::error::Recovery;
 use techy::extract::{keyvals_argument, parsed_keyvals, KeyValsArgument};
 use techy::latexlike::minidefs::{self, minilatex_package};
@@ -473,6 +473,38 @@ fn random_lists_round_trip() {
         let soup: String = (0..n).map(|_| SOUP[rng.below(SOUP.len())]).collect();
         let open = [r"\kv[", r"\kv[b={", r"\two[", r"\br{", ""][rng.below(5)];
         round_trip(&language, &format!("{open}{soup}"));
+    }
+}
+
+/// The states of the nodes are written, those under a content delta and those without it.
+#[test]
+fn lists_with_a_content_delta_round_trip() {
+    let commands_off = ParsingStateDelta::new().rules(TokenRulesOverrides {
+        commands: CommandOverrides::disable(),
+        ..TokenRulesOverrides::default()
+    });
+    let inherits = list().with_content_state_delta(commands_off.clone());
+    let reverts = list()
+        .with_content_state_delta(commands_off)
+        .without_content_state_delta_in_nested_groups();
+    let pack = package(vec![
+        Def::Macro("kv", vec![spec(inherits)]),
+        Def::Macro("kw", vec![spec(reverts)]),
+    ]);
+    let language = language(Recovery::Tolerant, &pack);
+    for list in [
+        r"[\x{\emph{a}},k=\x{\emph{a}},l={\emph{a}}]",
+        r"[k={a}\x{\emph{a}}]",
+        r"[k={\emph a",
+    ] {
+        for name in ["kv", "kw"] {
+            let (result, _, back) = round_trip(&language, &format!(r"\{name}{list}"));
+            let commands = |result: &Parsed| -> Vec<bool> {
+                let nodes = result.tree.root().descendants();
+                nodes.map(|n| n.parsing_state().rules().commands_enabled()).collect()
+            };
+            assert_eq!(commands(&result), commands(&back), "{name} {list}");
+        }
     }
 }
 

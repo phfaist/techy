@@ -73,6 +73,20 @@
 //! The value of a key without a spec of its own is read by the default value parser
 //! ([`KeyValsValueArgumentParser`]): a group, as in `title={a, b}`, or everything up to
 //! the next entry separator.
+//!
+//! # The parsing state of the content
+//!
+//! The content is read under the state that the argument itself is read under, unless the
+//! parser has a content state delta
+//! ([`with_content_state_delta`](KeyValsArgumentParser::with_content_state_delta)). This
+//! delta applies between the delimiters of the list only, and not to the whitespace and
+//! comments before the opening delimiter.
+//! [`CharsGroupArgumentParser`](super::CharsGroupArgumentParser) makes the same distinction
+//! for one group of characters. The two differ in the groups nested in the content: that
+//! parser reads them under the outer state by default, and in a list they inherit the content
+//! state delta, unless
+//! [`without_content_state_delta_in_nested_groups`](KeyValsArgumentParser::without_content_state_delta_in_nested_groups)
+//! is set.
 
 use alloc::boxed::Box;
 use alloc::collections::btree_map::{BTreeMap, Entry};
@@ -82,7 +96,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::fmt;
 
 use crate::engine::{Frame, FrameTitle, ParseDriver};
@@ -135,8 +149,8 @@ use super::{
 /// empty, at the position after the value, if in a tolerant parse the token there cannot
 /// be read.
 ///
-/// What follows a value is read under the parsing state of the list, whatever state the
-/// value itself has. If the language reads the entry separator there as the beginning of
+/// What follows a value is read under the parsing state of the list's content, whatever state
+/// the value itself has. If the language reads the entry separator there as the beginning of
 /// specials, as in `[title={a},,b]` with the specials `,,`, the specials are unexpected
 /// content, and the warning [`SeparatorReadAsSpecials`] is recorded before this error.
 ///
@@ -460,6 +474,26 @@ pub struct StandaloneArgumentsForm<L: Lang> {
 ///
 /// The parser does not report an unknown key, a repeated key or a key without a value.
 ///
+/// # The parsing state of the content
+///
+/// Three state changes can apply to a list, each to a smaller part of the argument than the
+/// one before:
+///
+/// - the [`parsing_state_delta`](ArgumentSpec::parsing_state_delta) of the argument's own
+///   spec covers the whole argument, including the search for the opening delimiter and the
+///   whitespace and comments before it;
+/// - the *content state delta*
+///   ([`with_content_state_delta`](KeyValsArgumentParser::with_content_state_delta)) covers
+///   what stands between the delimiters of the list: keys, separators, values, and the
+///   whitespace and comments around them;
+/// - the `parsing_state_delta` of the spec of a value covers this value.
+///
+/// Each one is applied on top of the ones before it. A group nested in the list inherits the
+/// state at its place, and so the content state delta, unless
+/// [`without_content_state_delta_in_nested_groups`](KeyValsArgumentParser::without_content_state_delta_in_nested_groups)
+/// is set. Without a content state delta, the content is read under the state of the
+/// argument.
+///
 /// # Paragraph breaks
 ///
 /// The parser reports nothing of its own for a paragraph break in the list. What the
@@ -477,12 +511,16 @@ pub struct StandaloneArgumentsForm<L: Lang> {
 /// A language that does not allow paragraph breaks in a list reports them itself, when it
 /// reads the entries.
 ///
-/// To make blank lines plain whitespace in either style, turn the paragraph rules off in the
-/// [`parsing_state_delta`](ArgumentSpec::parsing_state_delta) of the argument's spec, with
-/// [`ParagraphOverrides::disable`](crate::core::token::ParagraphOverrides::disable). This
-/// applies to everything in the argument, so braces do not bring paragraph breaks back:
-/// a blank line inside `title={…}` is plain whitespace, too. The opening delimiter of the
-/// list may then also follow a blank line.
+/// To make blank lines plain whitespace in either style, turn the paragraph rules off with
+/// [`ParagraphOverrides::disable`](crate::core::token::ParagraphOverrides::disable) in the
+/// content state delta
+/// ([`with_content_state_delta`](KeyValsArgumentParser::with_content_state_delta)). This
+/// applies to everything in the list, so braces do not bring paragraph breaks back: a blank
+/// line inside `title={…}` is plain whitespace, too, unless
+/// [`without_content_state_delta_in_nested_groups`](KeyValsArgumentParser::without_content_state_delta_in_nested_groups)
+/// is set. In the [`parsing_state_delta`](ArgumentSpec::parsing_state_delta) of the argument's
+/// spec, the same setting also covers what stands before the list, whose opening delimiter
+/// may then follow a blank line.
 ///
 /// # Content
 ///
@@ -557,6 +595,8 @@ pub struct KeyValsArgumentParser<L: Lang> {
     plain_form: Option<PlainForm<L>>,
     keys_as_plain_characters: bool,
     standalone_arguments_form: Option<StandaloneArgumentsForm<L>>,
+    content_state_delta: Option<ParsingStateDelta<L>>,
+    content_state_delta_in_nested_groups: bool,
     keys: BTreeMap<Box<str>, Arc<ArgumentSpec<L>>>,
     /// The first key given twice: a configuration error, reported where the parser runs.
     duplicate_key: Option<Box<str>>,
@@ -617,6 +657,8 @@ where
             plain_form: None,
             keys_as_plain_characters: false,
             standalone_arguments_form: None,
+            content_state_delta: None,
+            content_state_delta_in_nested_groups: true,
             keys: BTreeMap::new(),
             duplicate_key: None,
             unknown_key_value: Arc::new(ArgumentSpec::new_unnamed(Arc::clone(&value_parser))),
@@ -654,10 +696,16 @@ impl<L: LangHasGroups> KeyValsArgumentParser<L> {
     /// ([`with_unwrap_lone_group`](super::OptionalGroupArgumentParser::with_unwrap_lone_group)),
     /// so `[{a, b}]` is the plain value `a, b`.
     ///
-    /// The one difference concerns a driver that supplies a group parser of its own
+    /// One difference concerns a driver that supplies a group parser of its own
     /// ([`ParseDriver::make_group_parser`](crate::core::ParseDriver::make_group_parser)):
     /// `OptionalGroupArgumentParser` uses it for the group of the argument, and this parser
     /// does not.
+    ///
+    /// A content state delta
+    /// ([`with_content_state_delta`](KeyValsArgumentParser::with_content_state_delta))
+    /// applies to a plain value as to a list. `OptionalGroupArgumentParser` has no such
+    /// setting, so under a content state delta the nodes can differ from those that it
+    /// returns. Which nodes are the content is still decided in the same way.
     ///
     /// Without this setting, every argument is a list, and `[My tag]` is a list of one bare
     /// key.
@@ -683,6 +731,138 @@ impl<L: LangHasGroups> KeyValsArgumentParser<L> {
     /// no key-value separator.
     pub fn with_standalone_arguments_form(mut self, form: StandaloneArgumentsForm<L>) -> Self {
         self.standalone_arguments_form = Some(form);
+        self
+    }
+
+    /// Reads the content of the list under a parsing state of its own: the state of the
+    /// argument with `delta` applied. A second call replaces the delta of the first.
+    ///
+    /// The delta applies to everything between the delimiters of the list: to keys and
+    /// values, to the separators and the whitespace and comments around them, to what follows
+    /// a value, and to a plain value
+    /// ([`with_plain_form`](KeyValsArgumentParser::with_plain_form)). Groups nested in the
+    /// list inherit it, unless
+    /// [`without_content_state_delta_in_nested_groups`](KeyValsArgumentParser::without_content_state_delta_in_nested_groups)
+    /// is set.
+    ///
+    /// The delta does not apply before the opening delimiter has been read. The whitespace and
+    /// comments before it, the check of
+    /// [`require_adjacent`](KeyValsArgumentParser::require_adjacent) and the opening delimiter
+    /// itself are read under the state of the argument, so the delta never decides whether the
+    /// argument is there. The [`parsing_state_delta`](ArgumentSpec::parsing_state_delta) of the
+    /// argument's spec, in contrast, covers all of this and the content as well.
+    ///
+    /// The `parsing_state_delta` of the spec of a value is applied on top of `delta`. A value
+    /// that needs a feature which `delta` turns off turns it on again there:
+    /// `enabled: Some(true)` in the overrides of the feature restores it with its original
+    /// rules.
+    ///
+    /// Group rules for the content belong in [`GroupOverrides::rules`], not in
+    /// [`GroupOverrides::temporary`]: temporary rules end where a group is entered, and so at
+    /// the opening delimiter of the list.
+    ///
+    /// # Example
+    ///
+    /// A list of targets, as in `\ref{a,b}`. In the content, commands and specials are off,
+    /// so `\` and `~` are ordinary characters. Everything else is read as before: `$` still
+    /// opens a math group, and `%` begins a comment. To turn these off as well, set
+    /// [`GroupOverrides::rules`] and use
+    /// [`CommentOverrides::disable`](crate::core::token::CommentOverrides::disable).
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use techy::core::constructs::{KeyValsArgumentParser, KeyValsSyntax, KeyValsValueGroup};
+    /// use techy::core::specs::{ArgumentSpec, Package};
+    /// use techy::core::token::{CommandOverrides, SpecialsOverrides, TokenRulesOverrides};
+    /// use techy::core::{Language, ParsingState, ParsingStateDelta};
+    /// use techy::error::Recovery;
+    /// use techy::extract::{self, KeyValsArgument};
+    /// use techy::latexlike::{CallableType, GroupType, Latexlike, LatexlikeDriver, MacroSpec};
+    ///
+    /// let targets = KeyValsArgumentParser::new(
+    ///     GroupType::Content,
+    ///     KeyValsSyntax {
+    ///         key_value_separator: None,
+    ///         ..KeyValsSyntax::new(KeyValsValueGroup::Class(GroupType::Content))
+    ///     },
+    /// )
+    /// .with_content_state_delta(ParsingStateDelta::new().rules(TokenRulesOverrides {
+    ///     commands: CommandOverrides::disable(),
+    ///     specials: SpecialsOverrides::disable(),
+    ///     ..TokenRulesOverrides::default()
+    /// }));
+    ///
+    /// let mut package: Package<Latexlike> = Package::new("mydefs");
+    /// package.insert(
+    ///     CallableType::Macro,
+    ///     "ref",
+    ///     Arc::new(MacroSpec::new(vec![Arc::new(ArgumentSpec::new(targets, "targets"))])),
+    /// );
+    /// let language: Language<Latexlike> = Language::new(
+    ///     LatexlikeDriver::new(Recovery::Strict),
+    ///     ParsingState::lang_initial_with_packages([package]).expect("seed state"),
+    /// );
+    ///
+    /// // `\x` is not defined, but in the list it is not a command.
+    /// let result = language.parse(r"\ref{sec:a, eq:\x~1}").unwrap();
+    /// let node = result.tree.root().child(0).unwrap();
+    /// let Some(KeyValsArgument::List(list)) = extract::keyvals_argument(node, 0).unwrap() else {
+    ///     panic!("this argument is a list")
+    /// };
+    /// let keys: Vec<_> = list.iter().map(|entry| entry.key().unwrap().into_owned()).collect();
+    /// assert_eq!(keys, ["sec:a", r"eq:\x~1"]);
+    /// ```
+    pub fn with_content_state_delta(mut self, delta: ParsingStateDelta<L>) -> Self {
+        self.content_state_delta = Some(delta);
+        self
+    }
+
+    /// Reads the groups nested in the list without the content state delta
+    /// ([`with_content_state_delta`](KeyValsArgumentParser::with_content_state_delta)).
+    /// Without a content state delta, this setting has no effect.
+    ///
+    /// With commands off in the content, `[\x, k={\x}, l=a{\x}]` then has the characters
+    /// `\x` as its first key, and an invocation of `\x` inside both pairs of braces.
+    ///
+    /// The setting is for the groups that the list opens itself:
+    ///
+    /// - A group in a key, in a plain value
+    ///   ([`with_plain_form`](KeyValsArgumentParser::with_plain_form)) and in the content that
+    ///   is reported as [`UnexpectedContentAfterValue`] is read under the state that the
+    ///   content of the list has without the delta.
+    /// - A group in a value that the default value parser reads
+    ///   ([`value_parser`](KeyValsArgumentParser::value_parser)), and the group that protects
+    ///   such a value, is read under the state that the value has without the delta. The
+    ///   [`parsing_state_delta`](ArgumentSpec::parsing_state_delta) of the value's own spec
+    ///   stays in force.
+    ///
+    /// Only the inside of a group is read without the delta. Whether a group opens at all is
+    /// decided at its place, under the delta: if the delta turns the group rules off, `{` in a
+    /// key is a character.
+    ///
+    /// These states are those at the beginning of the key or value: a definition made before
+    /// the group in the same key or value is not in force inside the group. Groups further
+    /// inside inherit the state of the group they stand in.
+    ///
+    /// The setting does not affect the arguments of a callable, which inherit the state at the
+    /// place of the callable. Nor does it affect a value with a parser of another type, a
+    /// nested `KeyValsArgumentParser` included: the value is read with the delta, and so are
+    /// the groups in it.
+    ///
+    /// The setting is meant for a delta that restricts what is read, by its token rules. The
+    /// content of the list still encloses its nested groups. A state event that is resolved
+    /// against the enclosing states
+    /// ([`ParseDriver::resolve_state_event`](crate::core::ParseDriver::resolve_state_event))
+    /// therefore finds the content state among them, with the delta. In the LaTeX-like preset,
+    /// this concerns a nested group that is in math mode where the content of the list is not,
+    /// because the delta leaves math mode or because the `parsing_state_delta` of a value's
+    /// spec enters it: an event in the group that leaves math mode
+    /// ([`Event::ExitMathContext`](crate::latexlike::Event::ExitMathContext)) returns to the
+    /// state of the content, with the delta. Where the delta leaves math mode, the same event
+    /// in the `parsing_state_delta` of a value's spec has this effect on the groups in the
+    /// value.
+    pub fn without_content_state_delta_in_nested_groups(mut self) -> Self {
+        self.content_state_delta_in_nested_groups = false;
         self
     }
 
@@ -829,6 +1009,17 @@ where
 
         stage_pre_space(cx, &mut noise.nodes, &open)?;
         cx.tokens.move_to(&open, TokenEdge::EndPastPostSpace);
+        // From here on, the content state delta applies: the probe above was not under it.
+        let (contents_state, nested_group_base) = match &self.content_state_delta {
+            Some(delta) => {
+                let state = cx.with_parsing_state(Arc::clone(&contents_state), |cx| {
+                    cx.derive_state(delta)
+                })?;
+                let is_reverted = !self.content_state_delta_in_nested_groups;
+                (state, is_reverted.then_some(contents_state))
+            }
+            None => (contents_state, None),
+        };
         // The list runs as a construct of its own, as a group does (`parse_group`): the
         // values are parsed between two content runs, so the descent guard counts a chain
         // of nested lists only through this level.
@@ -836,6 +1027,7 @@ where
             list: self,
             open,
             rule,
+            nested_group_base,
             standalone_specs: Vec::new(),
         };
         let (group, _delta) = cx.parse_construct(&mut list_parser, Some(contents_state), None)?;
@@ -1138,6 +1330,11 @@ struct KeyValsListParser<'p, L: Lang> {
     list: &'p KeyValsArgumentParser<L>,
     open: Token<L>,
     rule: Arc<GroupRule<L>>,
+    /// The state of the contents without the content state delta: the base state of the
+    /// groups that the reading of the list itself opens. Set if nested groups do not inherit
+    /// the state of the run they stand in
+    /// ([`KeyValsArgumentParser::without_content_state_delta_in_nested_groups`]).
+    nested_group_base: Option<Arc<ParsingState<L>>>,
     /// The spec of the value nodes, one per value spec used in this run. The key is
     /// compared by `Arc` identity.
     #[allow(clippy::type_complexity)]
@@ -1305,6 +1502,16 @@ where
         }
     }
 
+    /// The states of the constructs nested in a content run of the list itself. An invocation
+    /// always inherits the state of the run.
+    fn child_states<'c>(&self) -> ChildStateSpec<'c, L> {
+        let group = match &self.nested_group_base {
+            Some(base) => GroupChildState::Fixed(Arc::clone(base)),
+            None => GroupChildState::Inherit,
+        };
+        ChildStateSpec { group, invocation: InvocationChildState::Inherit }
+    }
+
     /// Runs the content loop up to the next separator at the top level or to the end of the
     /// list.
     fn read_key_run(
@@ -1335,7 +1542,7 @@ where
         };
         let state = Arc::clone(&cx.state);
         let stop = StopSpec::at_token(TokenStopKind::Predicate(&stop), false);
-        let outcome = run_nodes(cx, state, stop, ChildStateSpec::inherit())?;
+        let outcome = run_nodes(cx, state, stop, self.child_states())?;
         let end = match (outcome.stop, found.into_inner()) {
             (StopCause::TokenCondition { span, after }, Some((separator, end)))
                 if Some(separator) == key_value_separator && after == end =>
@@ -1532,24 +1739,24 @@ where
             .and_then(|text| self.list.keys.get(text))
             .unwrap_or(&self.list.unknown_key_value);
         let value_spec = Arc::clone(value_spec);
-        let value_state = match &value_spec.parsing_state_delta {
-            Some(delta) => cx.derive_state(delta)?,
-            None => Arc::clone(&cx.state),
-        };
+        let value_state = argument_state(cx, &value_spec)?;
+        // The default value parser needs more than its own state: that of the list, to tell
+        // which specials hide a separator for the list and which for this value alone, and
+        // the base of its nested groups.
+        let parser: &dyn Any = &*value_spec.parser;
+        let default_parser = parser.downcast_ref::<KeyValsValueArgumentParser<L>>();
+        let nested_groups = self.nested_group_base.as_ref().map(|base| (base, &*value_spec));
         let list_state = Arc::clone(&cx.state);
         let frame = Frame {
             title: FrameTitle::Quoted { label: "value of key", name: key.span.clone() },
             span: cx.here(),
         };
         let parsed = cx.with_frame(frame, |cx| {
-            cx.with_parsing_state(value_state, |cx| {
-                // The default value parser also needs the state of the list, to tell which
-                // specials hide a separator for the list and which for this value alone.
-                let parser: &dyn Any = &*value_spec.parser;
-                match parser.downcast_ref::<KeyValsValueArgumentParser<L>>() {
-                    Some(parser) => parser.parse_value(cx, Some(&list_state)).map(Some),
-                    None => value_spec.parser.parse_argument(cx, &value_spec),
+            cx.with_parsing_state(value_state, |cx| match default_parser {
+                Some(parser) => {
+                    parser.parse_value(cx, Some(&list_state), nested_groups).map(Some)
                 }
+                None => value_spec.parser.parse_argument(cx, &value_spec),
             })
         })?;
 
@@ -1684,7 +1891,7 @@ where
         };
         let state = Arc::clone(&cx.state);
         let stop = StopSpec::at_token(TokenStopKind::Predicate(&stop), false);
-        let outcome = run_nodes(cx, state, stop, ChildStateSpec::inherit())?;
+        let outcome = run_nodes(cx, state, stop, self.child_states())?;
         let end = self.stretch_end(cx, outcome.stop, &outcome.state, found.into_inner())?;
         Ok((outcome.nodes, end))
     }
@@ -1721,6 +1928,10 @@ struct Key<L: Lang> {
 /// next to the content. If it is not set, they are content, and the opening delimiter of a
 /// group must follow the key-value separator immediately.
 ///
+/// Groups in the value, the one that protects it included, inherit the parsing state of the
+/// value, unless the list reads its nested groups without its content state delta
+/// ([`KeyValsArgumentParser::without_content_state_delta_in_nested_groups`]).
+///
 /// The value is never absent. A value with nothing in it (`title=`) is provided, with empty
 /// content.
 pub struct KeyValsValueArgumentParser<L: Lang> {
@@ -1737,10 +1948,14 @@ where
     /// Reads a value under `cx.state`. `list_state` is the interior state of the list that
     /// the value belongs to, which decides whether specials that hide a separator are worth
     /// a warning ([`SeparatorReadAsSpecials`]); `None` records no such warning.
+    /// `nested_groups` is what the list reads its nested groups under, with the spec of the
+    /// value ([`group_base`](Self::group_base)); `None` lets the groups in the value inherit
+    /// the state of the value.
     fn parse_value(
         &self,
         cx: &mut ParseContext<'_, '_, L>,
         list_state: Option<&Arc<ParsingState<L>>>,
+        nested_groups: Option<(&Arc<ParsingState<L>>, &ArgumentSpec<L>)>,
     ) -> ConstructParserResult<L, ParsedArgumentNodes<L>> {
         let state = self.value_state(cx)?;
         cx.with_parsing_state(state, |cx| {
@@ -1760,9 +1975,9 @@ where
             match open {
                 Some((open, rule)) => {
                     stage_pre_space(cx, &mut noise.nodes, &open)?;
-                    self.parse_group_value(cx, noise.nodes, &open, rule)
+                    self.parse_group_value(cx, noise.nodes, &open, rule, nested_groups)
                 }
-                None => self.parse_plain_value(cx, noise.nodes, list_state),
+                None => self.parse_plain_value(cx, noise.nodes, list_state, nested_groups),
             }
         })
     }
@@ -1812,6 +2027,23 @@ where
         cx.derive_state(&delta)
     }
 
+    /// The base state of the groups in the value of `spec` where they are read without the
+    /// content state delta of the list: derived from `base` in the way the state of the
+    /// value itself is derived from that of the content.
+    ///
+    /// Called only for a value with a group in it, because a derivation is observed by the
+    /// driver and can fail.
+    fn group_base(
+        &self,
+        cx: &mut ParseContext<'_, '_, L>,
+        (base, spec): (&Arc<ParsingState<L>>, &ArgumentSpec<L>),
+    ) -> ConstructParserResult<L, Arc<ParsingState<L>>> {
+        cx.with_parsing_state(Arc::clone(base), |cx| {
+            let state = argument_state(cx, spec)?;
+            cx.with_parsing_state(state, |cx| self.value_state(cx))
+        })
+    }
+
     /// A value that is one group, opened by the unconsumed token `open`.
     fn parse_group_value(
         &self,
@@ -1819,11 +2051,16 @@ where
         mut nodes: Vec<BuildId>,
         open: &Token<L>,
         rule: Arc<GroupRule<L>>,
+        nested_groups: Option<(&Arc<ParsingState<L>>, &ArgumentSpec<L>)>,
     ) -> ConstructParserResult<L, ParsedArgumentNodes<L>> {
         cx.tokens.move_to(open, TokenEdge::EndPastPostSpace);
-        let base = match self.protected_contents_delta(&cx.state, &rule) {
-            Some(delta) => cx.derive_state(&delta)?,
+        let base = match nested_groups {
+            Some(nested_groups) => self.group_base(cx, nested_groups)?,
             None => Arc::clone(&cx.state),
+        };
+        let base = match self.protected_contents_delta(&base, &rule) {
+            Some(delta) => cx.with_parsing_state(base, |cx| cx.derive_state(&delta))?,
+            None => base,
         };
         let (group, _delta) =
             cx.parse_group(base, open, rule, ChildStateSpec::inherit(), None)?;
@@ -1842,6 +2079,7 @@ where
         cx: &mut ParseContext<'_, '_, L>,
         mut nodes: Vec<BuildId>,
         list_state: Option<&Arc<ParsingState<L>>>,
+        nested_groups: Option<(&Arc<ParsingState<L>>, &ArgumentSpec<L>)>,
     ) -> ConstructParserResult<L, ParsedArgumentNodes<L>> {
         let hidden_separators = RefCell::new(Vec::new());
         let stop = |token: &Token<L>, reader: &dyn TokenReader<'_, L>| {
@@ -1853,11 +2091,30 @@ where
                 TokenKind::Char(c) if c == self.entry_separator
             ))
         };
+        let mut state = Arc::clone(&cx.state);
+        let mut group_base = None;
+        if let Some(nested_groups) = nested_groups {
+            // The base of the groups is derived where the first one opens. The callback below
+            // cannot do it, so the run is interrupted there.
+            let at_group = Cell::new(false);
+            let stop = |token: &Token<L>, reader: &dyn TokenReader<'_, L>| {
+                at_group.set(matches!(reader.token_kind(token), TokenKind::GroupOpen { .. }));
+                Ok(at_group.get() || stop(token, reader)?)
+            };
+            let stop = StopSpec::at_token(TokenStopKind::Predicate(&stop), false);
+            let outcome = run_nodes(cx, state, stop, ChildStateSpec::inherit())?;
+            nodes.extend(outcome.nodes);
+            state = outcome.state;
+            if at_group.get() {
+                group_base = Some(self.group_base(cx, nested_groups)?);
+            }
+        }
         // A group of the parser's own rules protects its contents from the list's
         // delimiters, as the group of a delimited value does.
         let group_state = |state: &Arc<ParsingState<L>>,
                            token: &Token<L>,
                            reader: &dyn TokenReader<'_, L>| {
+            let state = group_base.as_ref().unwrap_or(state);
             let TokenKind::GroupOpen { rule, .. } = reader.token_kind(token) else {
                 return Ok(Arc::clone(state));
             };
@@ -1875,14 +2132,15 @@ where
             group: GroupChildState::Compute(&group_state),
             invocation: InvocationChildState::Inherit,
         };
-        let state = Arc::clone(&cx.state);
-        let stop = StopSpec::at_token(TokenStopKind::Predicate(&stop), false);
-        let outcome = run_nodes(cx, state, stop, child_states)?;
+        // Without a group, the run above has read the whole value.
+        if nested_groups.is_none() || group_base.is_some() {
+            let stop = StopSpec::at_token(TokenStopKind::Predicate(&stop), false);
+            nodes.extend(run_nodes(cx, state, stop, child_states)?.nodes);
+        }
         if let Some(list_state) = list_state {
             warn_hidden_separators(cx, list_state, hidden_separators.into_inner());
         }
 
-        nodes.extend(outcome.nodes);
         let run = if self.trim_whitespace {
             trim_run(cx, nodes)?
         } else {
@@ -1906,6 +2164,10 @@ where
     /// temporary rule would otherwise keep all the temporary rules in force, the list's own
     /// delimiters among them, and `{a]b}` would not protect the `]`.
     ///
+    /// The rule is compared by value: the state that read the group and `state` can hold two
+    /// equal rules, one of the language and one of the parser's own. The descent goes by
+    /// identity, so the delta installs `rule` itself.
+    ///
     /// `None` for any other group, whose descent needs no help.
     fn protected_contents_delta(
         &self,
@@ -1917,8 +2179,9 @@ where
             KeyValsValueGroup::Rules(rules) if rules.iter().any(|own| own == rule)
         );
         let temporaries = state.rules().temporary_group_rules();
-        let is_temporary = temporaries.iter().any(|temporary| Arc::ptr_eq(temporary, rule));
-        (is_own && is_temporary && temporaries.len() > 1)
+        let is_temporary = temporaries.iter().any(|temporary| temporary == rule);
+        let is_alone = matches!(temporaries, [only] if Arc::ptr_eq(only, rule));
+        (is_own && is_temporary && !is_alone)
             .then(|| temporary_rules_delta(vec![Arc::clone(rule)]))
     }
 }
@@ -1933,12 +2196,23 @@ where
         cx: &mut ParseContext<'_, '_, L>,
         _spec: &ArgumentSpec<L>,
     ) -> ConstructParserResult<L, Option<ParsedArgumentNodes<L>>> {
-        self.parse_value(cx, None).map(Some)
+        self.parse_value(cx, None, None).map(Some)
     }
 
     /// An empty value is a value.
     fn can_match_empty(&self) -> bool {
         true
+    }
+}
+
+/// The state that the argument of `spec` is read under: `cx.state` with the delta of the spec.
+fn argument_state<L: Lang>(
+    cx: &mut ParseContext<'_, '_, L>,
+    spec: &ArgumentSpec<L>,
+) -> ConstructParserResult<L, Arc<ParsingState<L>>> {
+    match &spec.parsing_state_delta {
+        Some(delta) => cx.derive_state(delta),
+        None => Ok(Arc::clone(&cx.state)),
     }
 }
 
@@ -2452,6 +2726,11 @@ impl<L: Lang> fmt::Debug for KeyValsArgumentParser<L> {
             .field("plain_form", &self.plain_form)
             .field("keys_as_plain_characters", &self.keys_as_plain_characters)
             .field("standalone_arguments_form", &self.standalone_arguments_form)
+            .field("content_state_delta", &self.content_state_delta)
+            .field(
+                "content_state_delta_in_nested_groups",
+                &self.content_state_delta_in_nested_groups,
+            )
             .field("keys", &self.keys)
             .field("unknown_key_value", &self.unknown_key_value)
             .finish_non_exhaustive()

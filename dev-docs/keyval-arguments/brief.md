@@ -88,6 +88,8 @@ pylatexenc has no parser of this kind, so there is no parity target.
 | Value spec of an unknown key | `Arc<ArgumentSpec<L>>` | the default value parser, no delta |
 | Brace pair of the default value | a group class of the state, or the parser's own rules | required if values can occur |
 | Standalone-arguments form | callable type and syntax record (section 4.4) | required if values can occur |
+| Content state delta | a `ParsingStateDelta`, applied between the delimiters of the list (section 13, point 5) | none |
+| Content state delta in nested groups | inherited, or not applied to the groups that the list opens itself | inherited |
 
 The parser validates its configuration where it runs and reports
 `ImplementationErrorKind::MisconfiguredParser`, as the other standard parsers do:
@@ -853,6 +855,17 @@ Section numbers are those of the request.
   `latexlike::standalone_arguments_form()`, which is the specials form.
 - **Value specs with a state of their own.** `list.value_parser()` returns the default value
   parser, to put into an `ArgumentSpec` with a state delta.
+- **A state for the content** (the later request, section 13, point 5).
+  `with_content_state_delta(delta)` reads everything between the delimiters of the list under
+  the state of the argument plus `delta`. For the targets of `\ref{a,b}`, this is a delta
+  that turns commands and specials off. The state delta of the argument's spec is not the
+  place for it: it also covers the whitespace and comments before the list. A value that
+  needs what the delta turns off turns it on again in the delta of its own spec
+  (`enabled: Some(true)`).
+- **Groups in the content.** By default a group nested in the list inherits the content state
+  delta, so a brace group in a target is read as characters.
+  `without_content_state_delta_in_nested_groups()` reads such a group without the delta, as
+  FLM code. `CharsGroupArgumentParser`, which reads `\label{…}`, has the opposite default.
 - **An expression fallback must be off** in the parser of a value. The parser of a value
   does not know the separators, so a `GroupArgumentParser` with its default fallback reads
   the `,` of `[title=, draft]` as the value.
@@ -976,6 +989,24 @@ group "[" … "]"       no class     the list
   every state, with one limit: under a state that does not read the braces itself, a braced
   argument of a command protects a separator but not the closing delimiter of the list, so
   `[code=\b{a]b}]` ends at the first `]`.
+- **What the nested-groups setting covers.** A group in a key, in a plain value, in the
+  content after a value, and in a value that the default value parser reads, with the braces
+  of such a value; the delta of the value's own spec stays in force there. It does not cover
+  the arguments of a command, nor a value with a parser of another type, a nested list
+  included: these keep the delta, with the groups in them.
+- **Limits of the nested-groups setting.** Whether a group opens at all is decided under the
+  delta: if the delta turns the group rules off, `{` is a character. A group starts from the
+  state at the beginning of its key or value, so a definition made earlier in the same key or
+  value is unknown inside it. With both settings, a scope operation that fails in the delta
+  of a value's spec is reported twice for a value that holds a group. Temporary group rules
+  in the delta end at the opening delimiter of the list: group rules for the content go in
+  `GroupOverrides::rules`.
+- **Leaving math mode inside a nested group.** The content of the list still encloses its
+  nested groups. A nested group can be in math mode where the content is not: the delta
+  leaves math mode, or the delta of a value's spec enters it. A command in such a group that
+  leaves math mode (`Event::ExitMathContext`) returns to the state of the content, with the
+  delta. Where the delta only restricts what is read and no value enters math mode, this
+  does not occur.
 - **State effects do not cross entries.** A definition made in one entry is unknown in the
   next.
 - **Generated text is not cut.** Whitespace at the end of text that a construct generated,
@@ -1007,6 +1038,9 @@ Philippe has not decided these. Each is the choice this brief makes.
    `ExtractError::NotACallable`, `ExtractError::ArgumentIndexOutOfRange`,
    `SerializeError::MissingArgumentsOwner`, `SerializeError::UnidentifiedArgumentSpec` and
    `DeserializeError::UnresolvedArgumentSpec`. [corrected during the build]
+   The later request added `KeyValsArgumentParser::with_content_state_delta` and
+   `KeyValsArgumentParser::without_content_state_delta_in_nested_groups`.
+   [added with the content state]
 2. **Telling the forms apart** by the class of the content's group (section 4.2): ruled, see
    section 13, point 4. [changed by the owner's ruling on the tree shape]
 3. **Syntax settings are fixed at construction** (`KeyValsSyntax`), because the default
@@ -1069,6 +1103,12 @@ Philippe has not decided these. Each is the choice this brief makes.
       under a private type.
     - A value's own delimiters do not protect the closing delimiter of the list inside an
       argument of a callable, under a state that does not read those delimiters.
+    - The content state (section 13, point 5): a group that is read without the delta starts
+      from the state that the match of the opening delimiter yields, as the nested groups of
+      `CharsGroupArgumentParser` start from the outer state. The state of the groups in a
+      value is derived where the first group of that value opens, and not for a value without
+      one. The states of the list stay among the enclosing states of its nested groups
+      (section 10.4). [added with the content state]
 
 ## 12. Release
 
@@ -1081,8 +1121,9 @@ Philippe has not decided these. Each is the choice this brief makes.
 
 ## 13. Open points and rulings
 
-Philippe has ruled on all four points. The register states points 1 to 3 in
-[§dd-dr:keyvals-argument] and point 4 in [§dd-dr:keyvals-tree-shape]. [changed by the owner's ruling on the tree shape]
+Philippe has ruled on points 1 to 5. Point 6 is open. The register states points 1 to 3
+and 5 in [§dd-dr:keyvals-argument] and point 4 in [§dd-dr:keyvals-tree-shape].
+[changed by the owner's ruling on the tree shape; points 5 and 6 added with the content state]
 
 1. **A paragraph break in a list: ruled.** The core reports nothing of its own for it and
    gets no condition for it; a language that needs one provides it itself.
@@ -1125,3 +1166,20 @@ Philippe has ruled on all four points. The register states points 1 to 3 in
    - *Ruled afterwards:* a content designation that covers only a part of the children of a
      list group stays as built: the reader goes by the group and reads all of it.
      [ruled by the owner after the review]
+5. **The state of the content: ruled.** A later request of FLM: "A parsing state for the
+   interior of a list and for its nested groups." Philippe: "Build your version of request 1
+   as recommended." The three recommended choices:
+   - *Scope.* The delta covers the whole content, not the keys alone: keys, the token after a
+     value, and the base of each value's own delta.
+   - *Which groups can be read without it.* Every group that the list's own reading opens: in
+     a key, in a default plain value, and the braces of a default braced value. The arguments
+     of commands and a language's own value parser are not affected, and a value's own delta
+     stays in force inside.
+   - *Default.* Nested groups inherit the delta.
+6. **Group classes for the list, the entry and the key: not built, and not ruled.** The same
+   request asked for them, as a minor point, so that a tree dump can tell these groups from
+   others. The advice given was against it: the class of a group is the class of a delimiter
+   rule of the language, and the reader tells a list from the plain form by the missing class
+   ([§dd-dr:keyvals-tree-shape]). A dump that knows the argument can label these nodes
+   through the reader: `keyvals_argument` answers `List` for a list, and its entries give
+   the entry, key and value nodes.

@@ -26,17 +26,19 @@ use crate::spec::{
     ArgumentParser, ArgumentSpec, CallableSpec, ParsedArgumentNodes, StandaloneArgumentsSpec,
 };
 use crate::state::{
-    GroupOverrides, Lang, ParagraphOverrides, ParsingState, ParsingStateDelta,
-    SpecialsOverrides, TokenRulesOverrides, WhitespaceOverrides,
+    CommandOverrides, CommentOverrides, GroupOverrides, Lang, ParagraphOverrides, ParsingState,
+    ParsingStateDelta, SpecialsOverrides, TokenRulesOverrides, WhitespaceOverrides,
 };
 use crate::token::{GroupRule, StdTokenReader, TokenEdge};
 
 use super::argument_parsers::stage;
 use super::{
     ChildStateSpec, ConstructParser, ConstructParserResult, GroupArgumentParser, ImplementationError, ImplementationErrorKind, KeyNotPlainCharacters,
-    Invocation, KeyValsArgumentParser, KeyValsSyntax, KeyValsValueGroup, MarkerArgumentParser,
+    Invocation, KeyValsArgumentParser, KeyValsSyntax, KeyValsValueArgumentParser,
+    KeyValsValueGroup, MarkerArgumentParser,
     MissingMandatoryArgument, NodesOutcome, NodesParser, OptionalGroupArgumentParser,
-    ParseContext, SeparatorReadAsSpecials, StandaloneArgumentsForm, StopCause, StopSpec,
+    ParseContext, ScopeOpFailed, SeparatorReadAsSpecials, StandaloneArgumentsForm, StopCause,
+    StopSpec,
     UnclosedGroup, UnclosedGroupFound,
     UnexpectedContentAfterValue, VerbatimArgumentParser,
 };
@@ -424,9 +426,17 @@ fn the_shape_of_a_list() {
     for ((parser, input, tree, spans), has_errors) in
         cases.chain(with_errors.iter().map(|case| (case, true)))
     {
+        // Without a content state delta, the setting for nested groups changes nothing.
+        let without_effect = || parser().without_content_state_delta_in_nested_groups();
         let result = match has_errors {
-            false => check(parser, input, tree),
-            true => check_errors(parser, input, tree),
+            false => {
+                check(without_effect, input, tree);
+                check(parser, input, tree)
+            }
+            true => {
+                check_errors(without_effect, input, tree);
+                check_errors(parser, input, tree)
+            }
         };
         let list = list_node(&result);
         assert!(list.group_type().is_none(), "{input}");
@@ -1806,6 +1816,625 @@ fn an_argument_without_paragraph_rules_reads_blank_lines_as_whitespace() {
             is_specials
         );
     }
+}
+
+// --- the state of the content --------------------------------------------------------------------
+
+/// Commands and specials off: `\n` and `--` are characters.
+fn characters() -> Delta {
+    ParsingStateDelta::new().rules(TokenRulesOverrides {
+        commands: CommandOverrides::disable(),
+        specials: SpecialsOverrides::disable(),
+        ..TokenRulesOverrides::default()
+    })
+}
+
+fn specials_off() -> Delta {
+    ParsingStateDelta::new().rules(TokenRulesOverrides {
+        specials: SpecialsOverrides::disable(),
+        ..TokenRulesOverrides::default()
+    })
+}
+
+fn comments_off() -> Delta {
+    ParsingStateDelta::new().rules(TokenRulesOverrides {
+        comments: CommentOverrides::disable(),
+        ..TokenRulesOverrides::default()
+    })
+}
+
+fn group_overrides(groups: GroupOverrides<Latexlike>) -> Delta {
+    ParsingStateDelta::new()
+        .rules(TokenRulesOverrides { groups, ..TokenRulesOverrides::default() })
+}
+
+/// A delta that cannot be applied: every derivation records one [`ScopeOpFailed`].
+fn failing() -> Delta {
+    ParsingStateDelta::new().scope_op(ScopeOp::Unload { name: "nowhere".into() })
+}
+
+/// The list in braces, a group of the class form.
+fn braces_with(syntax: Syntax) -> KeyVals {
+    KeyVals::new(GroupType::Content, syntax)
+        .with_standalone_arguments_form(standalone_arguments_form())
+}
+
+/// The delimiters of a list, the brace pair of its values, and its constructor.
+type ListForm = (&'static str, &'static str, ValueGroup, fn(Syntax) -> KeyVals);
+
+/// Every combination of the form of the list and of the brace pair of its values.
+fn list_forms() -> Vec<ListForm> {
+    let mut forms: Vec<ListForm> = Vec::new();
+    for value_group in value_groups() {
+        forms.push(("[", "]", value_group.clone(), list_with));
+        forms.push(("{", "}", value_group, braces_with));
+    }
+    forms
+}
+
+/// The dump of the arguments of `\kv` and the diagnostics (as [`found`]), where `--` and
+/// `,,` are specials.
+fn read_with_specials(parser: KeyVals, input: &str) -> (String, Vec<(Severity, String)>) {
+    let input = format!(r"\kv{input}");
+    let result = parse_with_specials(parser, &["--", ",,"], &input, Recovery::Tolerant);
+    let diagnostics =
+        found(&result).into_iter().map(|(severity, text, _)| (severity, text.into())).collect();
+    (dump_children(result.tree.root().child(0).unwrap()), diagnostics)
+}
+
+#[test]
+fn the_content_delta_does_not_change_how_the_list_opens() {
+    let deltas: [fn() -> Delta; 4] =
+        [comments_off, || group_overrides(GroupOverrides::disable()), characters, raw_text];
+    for delta in deltas {
+        for (open, close, value_group, form) in list_forms() {
+            let without = || form(Syntax::new(value_group.clone()));
+            let with = || without().with_content_state_delta(delta());
+            // The comment, the whitespace and the delimiter are read as without the delta.
+            for (noise, tree) in [("", ""), (" ", ""), ("% c\n ", "% "), ("% c\n% d\n", "% % ")] {
+                let input = format!("{noise}{open}a,b{close}");
+                let tree = format!("{tree}~{open}(('a')), (('b')){close}");
+                check(without, &input, &tree);
+                check(with, &input, &tree);
+                check(|| with().optional(), &input, &tree);
+            }
+            let input = format!("{open}a{close}");
+            check(|| with().require_adjacent(), &input, &format!("~{open}(('a')){close}"));
+            // An optional argument that is not there, and a mandatory one that is missing.
+            let after_noise = format!("% c\n{open}a{close}");
+            for (parser, input) in [
+                (&with as &dyn Fn() -> KeyVals, " x"),
+                (&|| with().require_adjacent(), &after_noise),
+            ] {
+                let result = check_errors(parser, input, "");
+                assert!(only_diagnostic(&result).data().is::<MissingMandatoryArgument>());
+                check(|| parser().optional(), input, "");
+            }
+        }
+    }
+    // The delta does apply after the opening delimiter.
+    check(|| list().with_content_state_delta(comments_off()), "% c\n[%a]", "% ~[(('%a'))]");
+}
+
+#[test]
+fn the_content_state_is_derived_once_and_only_for_a_list_that_is_there() {
+    let parser = || list().optional().with_content_state_delta(failing());
+    check(parser, " x", "");
+    let result = check_errors(parser, "[a={b},c]", "~[(('a') <'=' {*'b'}>), (('c'))]");
+    let diagnostic = only_diagnostic(&result);
+    assert!(diagnostic.data().is::<ScopeOpFailed>());
+    assert_eq!(diagnostic.span().start(), 4, "right after the opening delimiter");
+}
+
+#[test]
+fn the_content_state_is_the_state_of_the_list_group_and_of_its_nodes() {
+    let math = || list().with_content_state_delta(ParsingStateDelta::new().mode(Mode::Math));
+    let result = check(math, "% c\n[a,b={c}]", "% ~[(('a')), (('b') <'=' {*'c'}>)]");
+    let kv = result.tree.root().child(0).unwrap();
+    assert_eq!(kv.child(0).unwrap().parsing_state().mode(), Mode::Text);
+    assert!(list_node(&result).descendants().all(|n| n.parsing_state().mode() == Mode::Math));
+    // The group itself, which is not one of its descendants. Under both settings, too.
+    let both = || math().without_content_state_delta_in_nested_groups();
+    for result in [result, check(both, "[a,{b}]", "~[(('a')), (({'b'}))]")] {
+        assert_eq!(list_node(&result).parsing_state().mode(), Mode::Math);
+    }
+}
+
+#[test]
+fn the_content_delta_covers_the_whole_content() {
+    for (open, close, value_group, form) in list_forms() {
+        let parser = || {
+            form(Syntax::new(value_group.clone())).with_content_state_delta(characters())
+        };
+        for (input, tree) in [
+            // A key, a value without delimiters, and a value in its own.
+            (r"\n--,b", r"(('\n--')), (('b'))"),
+            (r"\n--=\n--", r"(('\n--') <'=' *'\n--'>)"),
+            (r"k={\n--}", r"(('k') <'=' {*'\n--'}>)"),
+            // `,,` is two separators, in a key, in a value and after a value.
+            ("a,,b", "(('a')), (), (('b'))"),
+            ("k=a,,b", "(('k') <'=' *'a'>), (), (('b'))"),
+            ("k={a},,b", "(('k') <'=' {*'a'}>), (), (('b'))"),
+        ] {
+            let actual = read_with_specials(parser(), &format!("{open}{input}{close}"));
+            assert_eq!(actual, (format!("~{open}{tree}{close}"), vec![]), "{input}");
+        }
+        // The plain form.
+        let input = format!(r"{open}\n--{close}");
+        let actual = read_with_specials(parser().with_plain_form(None), &input);
+        assert_eq!(actual, (format!(r"{open}'\n--'{close}"), vec![]));
+        // After a value.
+        let input = format!(r"{open}k={{a}}\n--,b{close}");
+        let tree = format!(r"~{open}(('k') <'=' {{*'a'}}> '\n--'), (('b')){close}");
+        let actual = read_with_specials(parser(), &input);
+        assert_eq!(actual, (tree, vec![(Severity::Error, String::from(r"\"))]));
+    }
+    // The noise after a value: with comments off, `%` is unexpected content.
+    let no_comments = || list().with_content_state_delta(comments_off());
+    let result = check_errors(no_comments, "[a={b}%c]", "~[(('a') <'=' {*'b'}> '%c')]");
+    assert!(only_diagnostic(&result).data().is::<UnexpectedContentAfterValue>());
+}
+
+#[test]
+fn the_delta_of_a_value_is_applied_on_top_of_the_content_delta() {
+    let commands_on = ParsingStateDelta::new().rules(TokenRulesOverrides {
+        commands: CommandOverrides { enabled: Some(true), ..CommandOverrides::default() },
+        ..TokenRulesOverrides::default()
+    });
+    let parser = || {
+        let math = ParsingStateDelta::new().mode(Mode::Math);
+        let math = ArgumentSpec::new(list().value_parser(), "math").with_state_delta(math);
+        with_code(list(), commands_on.clone())
+            .with_key("math", Arc::new(math))
+            .with_content_state_delta(characters())
+    };
+    let input = r"[code=\n x,k=\n x,code={\n},math=\n]";
+    let tree = "~[(('code') <'=' *n<> *'x'>), (('k') <'=' *'\\n x'>), (('code') <'=' {*n<>}>), \
+                (('math') <'=' *'\\n'>)]";
+    let result = check(parser, input, tree);
+    let math = values(list_node(&result))[3].argument_content_nodes(0).unwrap();
+    assert_eq!(math.first().unwrap().parsing_state().mode(), Mode::Math);
+}
+
+#[test]
+fn nested_groups_inherit_the_content_delta_at_every_depth() {
+    for (open, close, value_group, form) in list_forms() {
+        let parser = || {
+            form(Syntax::new(value_group.clone())).with_content_state_delta(characters())
+        };
+        for (input, tree) in [
+            (r"a{\n{\n}},b", r"(('a' {'\n' {'\n'}})), (('b'))"),
+            (r"k=a{\n{\n}}", r"(('k') <'=' *'a' *{'\n' {'\n'}}>)"),
+            (r"k={\n{\n}}", r"(('k') <'=' {*'\n' *{'\n'}}>)"),
+        ] {
+            let input = format!("{open}{input}{close}");
+            check(parser, &input, &format!("~{open}{tree}{close}"));
+        }
+        let input = format!(r"{open}{{\n{{\n}}}}{close}");
+        let tree = format!(r"{open}{{'\n' {{'\n'}}}}{close}");
+        check(|| parser().with_plain_form(Some(GroupType::Content)), &input, &tree);
+    }
+}
+
+#[test]
+fn nested_groups_can_be_read_without_the_content_delta() {
+    for (open, close, value_group, form) in list_forms() {
+        let parser = || {
+            form(Syntax::new(value_group.clone()))
+                .with_content_state_delta(characters())
+                .without_content_state_delta_in_nested_groups()
+        };
+        for (input, tree) in [
+            // In a key. Outside the group, the delta is in force.
+            (r"\n{\n},b", r"(('\n' {n<>})), (('b'))"),
+            (r"\n{\n}=\n", r"(('\n' {n<>}) <'=' *'\n'>)"),
+            // In a value without delimiters, and around a value.
+            (r"k=\n{\n}\n", r"(('k') <'=' *'\n' *{n<>} *'\n'>)"),
+            (r"k={\n},\n", r"(('k') <'=' {*n<>}>), (('\n'))"),
+            // Deeper groups inherit the state of the one around them.
+            (r"a{\n{\n}}", r"(('a' {n<> {n<>}}))"),
+            (r"k=a{\n{\n}}", r"(('k') <'=' *'a' *{n<> {n<>}}>)"),
+            (r"k={\n{\n}}", r"(('k') <'=' {*n<> *{n<>}}>)"),
+            // The delimiters of the list are protected as ever.
+            (r"a{b]c},k={b]c}", r"(('a' {'b]c'})), (('k') <'=' {*'b]c'}>)"),
+            (r"k=a{b]c{]}}", r"(('k') <'=' *'a' *{'b]c' {']'}}>)"),
+        ] {
+            let input = format!("{open}{input}{close}");
+            check(parser, &input, &format!("~{open}{tree}{close}"));
+        }
+        // After a value.
+        let input = format!(r"{open}k={{a}}\n{{\n}},b{close}");
+        let tree = format!(r"~{open}(('k') <'=' {{*'a'}}> '\n' {{n<>}}), (('b')){close}");
+        let result = check_errors(parser, &input, &tree);
+        assert!(only_diagnostic(&result).data().is::<UnexpectedContentAfterValue>());
+        // The plain form: a group in it, and the lone group that it looks through.
+        let plain = || parser().with_plain_form(Some(GroupType::Content));
+        let (input, tree) = (r"\n{\n}", r"'\n' {n<>}");
+        check(plain, &format!("{open}{input}{close}"), &format!("{open}{tree}{close}"));
+        let input = format!(r"{open}{{\n}}{close}");
+        let result = check(plain, &input, &format!("{open}{{n<>}}{close}"));
+        let kv = result.tree.root().child(0).unwrap();
+        assert_eq!(dump(kv.argument_content_nodes(0).unwrap().get(0).unwrap()), "n<>");
+    }
+}
+
+#[test]
+fn nested_groups_in_the_delimiters_of_the_list_are_read_without_the_content_delta() {
+    for value_group in value_groups() {
+        let parser = || {
+            list_with(Syntax::new(value_group.clone()))
+                .with_content_state_delta(characters())
+                .without_content_state_delta_in_nested_groups()
+        };
+        check(parser, r"[a,[b,\n[\n]],c]", r"~[(('a')), ((['b,' n<> [n<>]])), (('c'))]");
+        check(parser, r"[k=\n[b,\n[\n]],c]", r"~[(('k') <'=' *'\n' *['b,' n<> [n<>]]>), (('c'))]");
+        check(|| parser().with_plain_form(None), r"[\n[\n,]]", r"['\n' [n<> ',']]");
+    }
+}
+
+#[test]
+fn a_group_in_a_value_keeps_the_delta_of_the_value() {
+    for (open, close, value_group, form) in list_forms() {
+        let parser = |delta: Delta| {
+            with_code(form(Syntax::new(value_group.clone())), delta)
+                .with_content_state_delta(characters())
+                .without_content_state_delta_in_nested_groups()
+        };
+        for (input, tree) in [
+            (r"code=%{%\n{%\n}}", r"(('code') <'=' *'%' *{'%' n<> {'%' n<>}}>)"),
+            (r"code={%\n{%\n}}", r"(('code') <'=' {*'%' *n<> *{'%' n<>}}>)"),
+        ] {
+            let input = format!("{open}{input}{close}");
+            check(|| parser(comments_off()), &input, &format!("~{open}{tree}{close}"));
+        }
+        for input in ["code=a{b}", "code={b}"] {
+            let input = format!(r"\kv{open}{input}{close}");
+            let argument = spec(parser(ParsingStateDelta::new().mode(Mode::Math)));
+            let result = try_parse(&language(Recovery::Strict, package(argument)), &input).unwrap();
+            let b = result.tree.descendants().find(|n| n.chars() == Some("b")).unwrap();
+            assert_eq!(b.parsing_state().mode(), Mode::Math, "{input}");
+        }
+    }
+}
+
+/// The brace pair of the values where the delta changes who declares it: the state of the
+/// groups, not that of the value, decides whether the pair is one of the parser's own.
+#[test]
+fn nested_groups_where_the_content_delta_changes_the_group_rules() {
+    // The delta takes the declared braces away. In a key, they are characters.
+    let raw = || {
+        list()
+            .with_content_state_delta(raw_text())
+            .without_content_state_delta_in_nested_groups()
+    };
+    for (input, tree) in [
+        (r"[k={\n]{]}\b{]}},c]", r"~[(('k') <'=' {*n<> *']' *{']'} *b<{']'}>}>), (('c'))]"),
+        (r"[k=%{\n]{]}},c]", r"~[(('k') <'=' *'%' *{n<> ']' {']'}}>), (('c'))]"),
+        (r"[{\n},c]", r"~[(('{\n}')), (('c'))]"),
+    ] {
+        check(raw, input, tree);
+    }
+    // The delta declares braces that the state of the argument does not have.
+    let angles = || {
+        group_overrides(GroupOverrides {
+            rules: Some(vec![pair("<", ">")]),
+            ..GroupOverrides::default()
+        })
+    };
+    let adds_braces = || {
+        group_overrides(GroupOverrides {
+            rules: Some(vec![pair("{", "}")]),
+            ..GroupOverrides::default()
+        })
+    };
+    for (input, tree) in [
+        ("[k={a]<]>{]}},c]", "~[(('k') <'=' {*'a]' *<']'> *{']'}}>), (('c'))]"),
+        ("[k=<{a]<]>{]}},c]", "~[(('k') <'=' *'<' *{'a]' <']'> {']'}}>), (('c'))]"),
+    ] {
+        let parser = list()
+            .with_content_state_delta(adds_braces())
+            .without_content_state_delta_in_nested_groups();
+        let argument = ArgumentSpec::new_unnamed(parser).with_state_delta(angles());
+        let language = language(Recovery::Strict, package(Arc::new(argument)));
+        let result = try_parse(&language, &format!(r"\kv{input}")).unwrap();
+        assert_eq!(dump(list_node(&result)), tree, "{input}");
+    }
+}
+
+#[test]
+fn only_the_groups_that_the_list_opens_are_read_without_the_content_delta() {
+    for (open, close, value_group, form) in list_forms() {
+        let parser = || {
+            let syntax = Syntax::new(value_group.clone());
+            let default = list().value_parser();
+            form(syntax)
+                .with_key("group", spec(GroupArgumentParser::new(GroupType::Content)))
+                .with_key("list", spec(braces_with(Syntax::new(value_group.clone()))))
+                .with_key("wrapped", spec(Delegates(default)))
+                .with_content_state_delta(specials_off())
+                .without_content_state_delta_in_nested_groups()
+        };
+        for (input, tree) in [
+            // An argument of a callable, against a group beside it.
+            (r"\b{--}{--}", "((b<{'--'}> {--<>}))"),
+            (r"k=\b{--}{--}", "(('k') <'=' *b<{'--'}> *{--<>}>)"),
+            // Values of other parsers.
+            ("group={--{--}}", "(('group') <'=' {*'--' *{'--'}}>)"),
+            ("list={a{--},k={--}}", "(('list') <'=' ~{*(('a' {'--'})), *(('k') <'=' {*'--'}>)}>)"),
+            ("wrapped={--}", "(('wrapped') <'=' {*'--'}>)"),
+        ] {
+            let actual = read_with_specials(parser(), &format!("{open}{input}{close}"));
+            assert_eq!(actual, (format!("~{open}{tree}{close}"), vec![]), "{input}");
+        }
+        // After a value.
+        let input = format!(r"{open}k={{a}}\b{{--}}{{--}}{close}");
+        let tree = format!("~{open}(('k') <'=' {{*'a'}}> b<{{'--'}}> {{--<>}}){close}");
+        assert_eq!(read_with_specials(parser(), &input).0, tree);
+    }
+}
+
+/// A value parser of another type that calls the default one.
+#[derive(Debug)]
+struct Delegates(Arc<KeyValsValueArgumentParser<Latexlike>>);
+
+impl ArgumentParser<Latexlike> for Delegates {
+    fn parse_argument(
+        &self,
+        cx: &mut ParseContext<'_, '_, Latexlike>,
+        spec: &ArgumentSpec<Latexlike>,
+    ) -> ConstructParserResult<Latexlike, Option<ParsedArgumentNodes<Latexlike>>> {
+        self.0.parse_argument(cx, spec)
+    }
+}
+
+/// The delta of a value is applied once more, for all its groups together, only where there
+/// is a content delta to leave out and a group to read.
+#[test]
+fn the_state_of_the_groups_in_a_value_is_derived_only_where_it_differs() {
+    let failures = |parser: KeyVals| {
+        let language = language(Recovery::Tolerant, package(spec(parser)));
+        let result = try_parse(&language, r"\kv[code={a},code=a{b}{c},code=d,code=,c]").unwrap();
+        assert!(result.diagnostics.iter().all(|d| d.data().is::<ScopeOpFailed>()));
+        result.diagnostics.len()
+    };
+    let parser = || with_code(list(), failing());
+    assert_eq!(failures(parser()), 4);
+    assert_eq!(failures(parser().without_content_state_delta_in_nested_groups()), 4);
+    assert_eq!(failures(parser().with_content_state_delta(characters())), 4);
+    let both = parser()
+        .with_content_state_delta(characters())
+        .without_content_state_delta_in_nested_groups();
+    assert_eq!(failures(both), 6);
+}
+
+/// A language whose session records what [`ParseDriver::observe_transition`] sees.
+#[derive(Debug, Clone, Copy)]
+struct ObservedLang;
+impl Lang for ObservedLang {
+    type Features = crate::state::AllLangFeatures;
+    type GroupTypeId = u32;
+    type CallableTypeId = u32;
+    type ModeId = ();
+    type StateExt = ();
+    type Event = ();
+    type SessionExt = Vec<String>;
+    type SourceOrigin = Option<String>;
+    type Tokenization = crate::token::StdTokenization;
+    type NodeExts = ();
+    type InvocationSyntax = ();
+    type Driver = ObservingDriver;
+    fn make_node_ext(
+        _kind: &NodeKind<Self>,
+        _span: &SourceSpan,
+        _state: &Arc<ParsingState<Self>>,
+        _children: crate::node::StagedChildren<'_, Self>,
+    ) -> Result<(), crate::node::NodeBuildError> {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ObservingDriver;
+impl ParseDriver<ObservedLang> for ObservingDriver {
+    fn recovery(&self) -> Recovery {
+        Recovery::Strict
+    }
+    /// Names a transition by what its delta sets: `content` for commands (the content state
+    /// delta of the test), `value` for comments (the delta of the value), `own [` for
+    /// temporary group rules, and `in [` for the interior of a group.
+    fn observe_transition(
+        &self,
+        seen: &mut Vec<String>,
+        _diagnostics: &mut crate::error::Diagnostics,
+        _prev: &ParsingState<ObservedLang>,
+        _new: &ParsingState<ObservedLang>,
+        delta: &ParsingStateDelta<ObservedLang>,
+    ) -> Result<(), ParseError> {
+        if delta.rules.commands.enabled.is_some() {
+            seen.push("content".into());
+        }
+        if delta.rules.comments.enabled.is_some() {
+            seen.push("value".into());
+        }
+        if let Some(rules) = &delta.rules.groups.temporary {
+            let open: Vec<_> = rules.iter().map(|rule| &*rule.open).collect();
+            seen.push(format!("own {}", open.join("")));
+        }
+        if let Some(Some(rule)) = &delta.rules.groups.expecting_close {
+            seen.push(format!("in {}", rule.open));
+        }
+        Ok(())
+    }
+}
+
+/// What a driver observes: the two settings add the derivations that they need, and none
+/// where they are off or have no effect.
+#[test]
+fn a_driver_observes_only_the_derivations_that_are_needed() {
+    let pair = |open: &str, close: &str| {
+        Arc::new(GroupRule { group_type: 0, open: open.into(), close: close.into() })
+    };
+    type Parser = KeyValsArgumentParser<ObservedLang>;
+    let observe = |declared: bool, value_delta: bool, settings: fn(Parser) -> Parser, input| {
+        let mut list: Parser = KeyValsArgumentParser::any_of(
+            [pair("[", "]")],
+            KeyValsSyntax::new(KeyValsValueGroup::Rules(vec![pair("{", "}")])),
+        )
+        .optional()
+        .with_standalone_arguments_form(StandaloneArgumentsForm {
+            callable_type: 0,
+            invocation_syntax: (),
+        });
+        if value_delta {
+            let delta = ParsingStateDelta::new().rules(TokenRulesOverrides {
+                comments: CommentOverrides::disable(),
+                ..TokenRulesOverrides::default()
+            });
+            let value = ArgumentSpec::new_unnamed(list.value_parser()).with_state_delta(delta);
+            list = list.with_unknown_key_value(Arc::new(value));
+        }
+        let argument = ArgumentSpec::new_unnamed(settings(list));
+        let rules = if declared { vec![pair("{", "}")] } else { vec![] };
+        let state = ParsingState::<ObservedLang>::lang_initial()
+            .unwrap()
+            .derived(&ParsingStateDelta::new().rules(TokenRulesOverrides {
+                groups: GroupOverrides {
+                    enabled: Some(true),
+                    rules: Some(rules),
+                    ..GroupOverrides::default()
+                },
+                ..TokenRulesOverrides::default()
+            }))
+            .unwrap();
+        let source: Arc<Source> = Arc::new(Source::new(input));
+        let mut reader = StdTokenReader::new(&source);
+        let mut session = ParserSession::new();
+        let driver = ObservingDriver;
+        let mut cx = ParseContext::new(&mut reader, Arc::new(state), &mut session, &driver);
+        argument.parser.parse_argument(&mut cx, &argument).unwrap();
+        session.ext.join(", ")
+    };
+    fn content(list: Parser) -> Parser {
+        list.with_content_state_delta(ParsingStateDelta::new().rules(TokenRulesOverrides {
+            commands: CommandOverrides::disable(),
+            ..TokenRulesOverrides::default()
+        }))
+    }
+    fn option(list: Parser) -> Parser {
+        list.without_content_state_delta_in_nested_groups()
+    }
+    let neither: fn(Parser) -> Parser = |list| list;
+    let both: fn(Parser) -> Parser = |list| option(content(list));
+
+    // An absent argument is only probed.
+    assert_eq!(observe(true, true, both, "x"), "own [");
+    // The language declares the braces, and the value has no delta: for the groups of the
+    // value, nothing is derived.
+    let input = "[a={b},c{d}=e{f}]";
+    let before = "own [, in [, in {, in {, in {";
+    for settings in [neither, option] {
+        assert_eq!(observe(true, false, settings, input), before);
+    }
+    for settings in [content, both] {
+        assert_eq!(observe(true, false, settings, input), before.replacen("in", "content, in", 1));
+    }
+    // The delta of a value is applied a second time for its groups, but not for a value
+    // without a group.
+    let input = "[a={b},c=d]";
+    assert_eq!(observe(true, true, neither, input), "own [, in [, value, in {, value");
+    assert_eq!(observe(true, true, option, input), "own [, in [, value, in {, value");
+    assert_eq!(observe(true, true, content, input), "own [, content, in [, value, in {, value");
+    assert_eq!(
+        observe(true, true, both, input),
+        "own [, content, in [, value, value, in {, value"
+    );
+    // The groups of a value without delimiters share one state.
+    let input = "[c=d{e}{f}]";
+    assert_eq!(observe(true, true, content, input), "own [, content, in [, value, in {, in {");
+    assert_eq!(
+        observe(true, true, both, input),
+        "own [, content, in [, value, value, in {, in {"
+    );
+    // So is the delta that adds the brace pair, where the language does not declare it. The
+    // state for the inside of a protected value is derived from the last of these states.
+    let input = "[a={b}]";
+    assert_eq!(observe(false, false, neither, input), "own [, in [, own [{, own {, in {");
+    assert_eq!(
+        observe(false, false, both, input),
+        "own [, content, in [, own [{, own [{, own {, in {"
+    );
+}
+
+#[test]
+fn an_unclosed_list_under_a_content_delta() {
+    let parsers: [fn() -> KeyVals; 2] = [
+        || list().with_content_state_delta(characters()),
+        || {
+            list()
+                .with_content_state_delta(characters())
+                .without_content_state_delta_in_nested_groups()
+        },
+    ];
+    for (parser, group) in parsers.into_iter().zip([r"{'\n'}", "{n<>}"]) {
+        for (input, tree) in [
+            (
+                r"[\n, b={\n}",
+                format!(r"~[(('\n')), (' ' ('b') <'=' {}>)", group.replace('{', "{*")),
+            ),
+            (r"[a{\n}", format!("~[(('a' {group}))")),
+            (r"[k={a}", String::from("~[(('k') <'=' {*'a'}>)")),
+        ] {
+            let result = check_errors(parser, input, &tree);
+            let unclosed = only_diagnostic(&result);
+            assert!(unclosed.data().is::<UnclosedGroup>());
+            assert_eq!(at(unclosed), "[");
+        }
+        // A closing delimiter of a group around the list.
+        let input = r"{\kv[\n,a{\n}} x";
+        let argument = || spec(parser());
+        let result = try_parse(&language(Recovery::Tolerant, package(argument())), input).unwrap();
+        let kv = result.tree.root().child(0).unwrap().child(0).unwrap();
+        assert_eq!(dump_children(kv), format!(r"~[(('\n')), (('a' {group}))"));
+        let stray = only_diagnostic(&result);
+        let unclosed = stray.data().downcast_ref::<UnclosedGroup>().unwrap();
+        assert_eq!(unclosed.found, UnclosedGroupFound::StrayClose);
+        let error =
+            expect_error(try_parse(&language(Recovery::Strict, package(argument())), input));
+        assert_eq!(error.span().range(), stray.span().range());
+    }
+    // A list whose delta turns groups off still ends at its closing delimiter.
+    for (open, close, value_group, form) in list_forms() {
+        let parser = || {
+            form(Syntax::new(value_group.clone()))
+                .with_content_state_delta(group_overrides(GroupOverrides::disable()))
+        };
+        check(parser, &format!("{open}a,b{close}"), &format!("~{open}(('a')), (('b')){close}"));
+    }
+}
+
+#[test]
+fn a_content_delta_can_make_blank_lines_whitespace() {
+    let layout = ParsingStateDelta::new().rules(TokenRulesOverrides {
+        paragraphs: ParagraphOverrides::disable(),
+        ..TokenRulesOverrides::default()
+    });
+    let inherits = list().with_content_state_delta(layout);
+    let language = |parser: KeyVals| {
+        Language::new(
+            LatexlikeDriver::new(Recovery::Strict)
+                .with_paragraph_break_style(ParagraphBreakStyle::Specials),
+            ParsingState::lang_initial_with_packages([package(spec(parser))]).unwrap(),
+        )
+    };
+    let language = language(inherits);
+    let result = try_parse(&language, "\\kv[a={b\n\nc}\n\n,\n\nd]").unwrap();
+    assert_eq!(
+        dump(list_node(&result)),
+        "~[(('a') <'=' {*'b\n\nc'}> '\n\n'), ('\n\n' ('d'))]"
+    );
+    // The paragraph break before the list is still one.
+    let error = expect_error(try_parse(&language, "\\kv\n\n[a]"));
+    assert!(error.data().is::<MissingMandatoryArgument>());
 }
 
 // --- limits and configuration -------------------------------------------------------------------------

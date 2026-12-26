@@ -10,19 +10,22 @@ use std::any::Any;
 use std::sync::Arc;
 
 use techy::core::constructs::{
-    ArgumentParser, KeyValsArgumentParser, KeyValsSyntax, KeyValsValueGroup,
-    MarkerArgumentParser, OptionalGroupArgumentParser,
+    ArgumentParser, GroupArgumentParser, KeyValsArgumentParser, KeyValsSyntax,
+    KeyValsValueGroup, MarkerArgumentParser, OptionalGroupArgumentParser,
 };
 use techy::core::node::{validate_tree, NodeKind, NodeRef, NodeSlice};
-use techy::core::specs::{ArgumentSpec, Package, StandaloneArgumentsSpec};
-use techy::core::token::{GroupOverrides, GroupRule, TokenRulesOverrides};
+use techy::core::specs::{ArgumentSpec, Package, ScopeOp, StandaloneArgumentsSpec};
+use techy::core::token::{
+    CommandOverrides, CommentOverrides, GroupOverrides, GroupRule, ParagraphOverrides,
+    SpecialsOverrides, TokenRulesOverrides, WhitespaceOverrides,
+};
 use techy::core::{Language, ParseResult, ParsingState, ParsingStateDelta, StdDescentGuardInit};
 use techy::error::{ParseError, Recovery};
 use techy::extract::{keyvals_argument, KeyValsArgument, ParsedKeyVals};
 use techy::latexlike::minidefs::minilatex_package;
 use techy::latexlike::{
     argument_specs, source_recomposer, standalone_arguments_form, CallableType, EnvironmentSpec,
-    GroupType, Latexlike, LatexlikeDriver, MacroSpec,
+    Event, GroupType, Latexlike, LatexlikeDriver, MacroSpec, Mode,
 };
 use techy::recompose::TreeRecomposer;
 
@@ -632,16 +635,22 @@ fn the_reader_agrees_with_the_model() {
 /// policies.
 #[test]
 fn deep_nesting_ends_at_the_descent_limit() {
-    let package = Arc::new(package(spec(list())));
-    for recovery in [Recovery::Tolerant, Recovery::Strict] {
-        let language = language(recovery, vec![Arc::clone(&package)])
-            .with_descent_guard_init(StdDescentGuardInit::default());
-        for (open, close) in [(r"\kv[a=", "]"), (r"\kv[a=", ""), (r"\kv[", "]"), ("{a=", "}")] {
-            let input = format!(r"\kv[{}{}]", open.repeat(2000), close.repeat(2000));
-            let Err(error) = language.parse(&*input) else { panic!("no limit") };
-            assert!(error.identifier().contains("descent"), "{}", error.identifier());
+    let limit = |parser: KeyVals, nests: &[(&str, &str)]| {
+        let package = Arc::new(package(spec(parser)));
+        for recovery in [Recovery::Tolerant, Recovery::Strict] {
+            let language = language(recovery, vec![Arc::clone(&package)])
+                .with_descent_guard_init(StdDescentGuardInit::default());
+            for (open, close) in nests {
+                let input = format!(r"\kv[{}{}]", open.repeat(2000), close.repeat(2000));
+                let Err(error) = language.parse(&*input) else { panic!("no limit") };
+                assert!(error.identifier().contains("descent"), "{}", error.identifier());
+            }
         }
-    }
+    };
+    limit(list(), &[(r"\kv[a=", "]"), (r"\kv[a=", ""), (r"\kv[", "]"), ("{a=", "}")]);
+    // Commands are off in the lists, and on again in the braces.
+    let reverts = raw(list()).without_content_state_delta_in_nested_groups();
+    limit(reverts, &[(r"{\kv[a=", "]}"), (r"a={\kv[", "]}"), (r"a=b{\kv[", "]}")]);
 }
 
 /// Any token soup, malformed input included: no panic, a valid tree, every byte
@@ -667,6 +676,14 @@ fn random_token_soup() {
         || separators('=', None).with_plain_form(None),
         || braces(),
         || plain(),
+        || raw(list()),
+        || raw(braces()).without_content_state_delta_in_nested_groups(),
+        || raw(list_with(Syntax::new(class()))).without_content_state_delta_in_nested_groups(),
+        || {
+            plain()
+                .with_content_state_delta(rules(TokenRulesOverrides::disable_all()))
+                .without_content_state_delta_in_nested_groups()
+        },
     ];
     let mut specs: Vec<Spec> = parsers.iter().map(|p| spec(p())).collect();
     specs.push(spec(nested()));
@@ -735,6 +752,431 @@ fn a_random_plain_value_equals_the_optional_group_parser() {
         assert_eq!(ours, fingerprint(&theirs, &input), "{input:?}");
     }
     assert!(lists < 400, "{lists}");
+}
+
+// --- the state of the content --------------------------------------------------------------------
+
+fn rules(rules: TokenRulesOverrides<Latexlike>) -> ParsingStateDelta<Latexlike> {
+    ParsingStateDelta::new().rules(rules)
+}
+
+/// `parser` with commands and specials off in the content of the list.
+fn raw(parser: KeyVals) -> KeyVals {
+    parser.with_content_state_delta(rules(TokenRulesOverrides {
+        commands: CommandOverrides::disable(),
+        specials: SpecialsOverrides::disable(),
+        ..TokenRulesOverrides::default()
+    }))
+}
+
+/// The keys and values that the reader finds in `\kv` + `input`, as [`read_view`] answers
+/// them. The parse must be clean.
+fn read(parser: KeyVals, input: &str) -> Vec<(String, Option<String>)> {
+    let input = format!(r"\kv{input}");
+    let language = language(Recovery::Strict, vec![Arc::new(package(spec(parser)))]);
+    let result = run(&language, &input).unwrap();
+    assert!(result.diagnostics.is_empty(), "{input:?}");
+    read_view(list_of(result.tree.root().child(0).unwrap(), &input))
+}
+
+#[test]
+fn the_reader_reads_a_list_with_a_content_delta_like_any_other() {
+    let expected = |entries: &[(&str, Option<&str>)]| -> Vec<(String, Option<String>)> {
+        entries.iter().map(|(k, v)| (k.to_string(), v.map(String::from))).collect()
+    };
+    // Where the delta makes no difference, the answers are those without it.
+    let input = "[a, k = 1 ,=x, , g={u,{v}} %c\n, e=, l=p{q,r}]";
+    let without = read(list(), input);
+    assert_eq!(without.len(), 6);
+    assert_eq!(read(raw(list()), input), without);
+    let with_both = raw(list()).without_content_state_delta_in_nested_groups();
+    assert_eq!(read(with_both, input), without);
+
+    // `\x` is not defined, so a strict parse accepts it as characters only.
+    assert_eq!(
+        read(raw(list()), r"[\x, k=\x, g={\x}]"),
+        expected(&[(r"\x", None), ("k", Some(r"\x")), ("g", Some(r"\x"))])
+    );
+    let reverts = || raw(list()).without_content_state_delta_in_nested_groups();
+    assert_eq!(
+        read(reverts(), r"[\x{a}, k=\x{\n}, g={\b{a,b}}]"),
+        expected(&[(r"\x{a}", None), ("k", Some(r"\x{\n}")), ("g", Some(r"\b{a,b}"))])
+    );
+    expect(
+        reverts(),
+        r"[\x{\n}, k=\x{\n}, g={\b{a,b}}]",
+        r"~[(('\x' {n<>})), (' ' ('k') <'=' *'\x' *{n<>}>), (' ' ('g') <'=' {*b<{'a,b'}>}>)]",
+        &[],
+    );
+    // The plain form.
+    let language = language(
+        Recovery::Strict,
+        vec![Arc::new(package(spec(reverts().with_plain_form(Some(GroupType::Content)))))],
+    );
+    let result = run(&language, r"\kv[{\n}]").unwrap();
+    match keyvals_argument(result.tree.root().child(0).unwrap(), 0) {
+        Ok(Some(KeyValsArgument::Plain(nodes))) => {
+            assert_eq!(nodes.iter().map(dump).collect::<Vec<_>>(), ["n<>"]);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The delta of the argument's spec covers the search for the list, and the content delta
+/// does not.
+#[test]
+fn the_content_delta_and_the_delta_of_the_argument() {
+    let no_comments = || {
+        rules(TokenRulesOverrides {
+            comments: CommentOverrides::disable(),
+            ..TokenRulesOverrides::default()
+        })
+    };
+    let input = "%c\n[%a,b]";
+    expect(
+        list().with_content_state_delta(no_comments()),
+        input,
+        "% ~[(('%a')), (('b'))]",
+        &[],
+    );
+    let argument = ArgumentSpec::new_unnamed(list().optional()).with_state_delta(no_comments());
+    let package = Arc::new(package(Arc::new(argument)));
+    let (tree, _) = probe_in(vec![package], &format!(r"\kv{input}"));
+    assert!(tree.starts_with("kv<>"), "{tree}");
+}
+
+/// `parser` with `delta` on the spec of the value of every key.
+fn with_value_delta(parser: KeyVals, delta: ParsingStateDelta<Latexlike>) -> KeyVals {
+    let value = ArgumentSpec::new_unnamed(parser.value_parser()).with_state_delta(delta);
+    parser.with_unknown_key_value(Arc::new(value))
+}
+
+/// The content of a list encloses its nested groups, also where they are read without the
+/// content delta. If this delta leaves math mode, the content is the innermost context that is
+/// not math, and an event that leaves math mode returns to it, with the delta.
+#[test]
+fn leaving_math_mode_in_a_nested_group_returns_to_a_content_state_that_is_not_math() {
+    let exit_math = || ParsingStateDelta::new().event(Event::ExitMathContext);
+    let parse = |parser: KeyVals, input: &str| {
+        let text = ArgumentSpec::new_unnamed(GroupArgumentParser::new(GroupType::Content))
+            .with_state_delta(exit_math());
+        let mut package = package(spec(parser));
+        package.insert(CallableType::Macro, "t", MacroSpec::new(vec![Arc::new(text)]));
+        let result = run(&language(Recovery::Strict, vec![Arc::new(package)]), input).unwrap();
+        assert!(result.diagnostics.is_empty(), "{input:?}");
+        // The macro stands in a nested group, which is in math mode as the list is.
+        for node in result.tree.root().descendants().filter(|n| n.macro_name() == Some("t")) {
+            assert_eq!(node.parsing_state().mode(), Mode::Math, "{input:?}");
+        }
+        dump_all(result.tree.root())
+    };
+    let commands_off = |delta: ParsingStateDelta<Latexlike>| {
+        delta.rules(TokenRulesOverrides {
+            commands: CommandOverrides::disable(),
+            ..TokenRulesOverrides::default()
+        })
+    };
+    let in_value_tree = |n: &str| {
+        format!("$kv<~[(('k') <'=' {{*{n}}}>), (('l') <'=' *'a' *{{{n}}} *{{{n}}}>)]>$")
+    };
+    let in_group_tree = |n: &str| {
+        let t = format!("t<{{{n}}}>");
+        format!("$kv<~[(({{{t}}})), (('k') <'=' {{*{t}}}>), (('l') <'=' *'a' *{{{t}}}>)]>$")
+    };
+    type Case<'a> = (&'a dyn Fn() -> KeyVals, &'a str, &'a dyn Fn(&str) -> String);
+    let cases: [Case<'_>; 2] = [
+        // The event in the delta of a value.
+        (
+            &|| with_value_delta(list(), exit_math()),
+            r"$\kv[k={\n},l=a{\n}{\n}]$",
+            &in_value_tree,
+        ),
+        // The event in the delta of an argument in a nested group.
+        (&list, r"$\kv[{\t{\n}},k={\t{\n}},l=a{\t{\n}}]$", &in_group_tree),
+    ];
+    for (parser, input, tree) in cases {
+        let with = |delta| {
+            let parser = parser().with_content_state_delta(delta);
+            parse(parser.without_content_state_delta_in_nested_groups(), input)
+        };
+        for to_text in [ParsingStateDelta::new().mode(Mode::Text), exit_math()] {
+            assert_eq!(with(commands_off(to_text)), tree(r"'\n'"));
+        }
+        // A delta that keeps the mode: the event leads to the text around the list.
+        assert_eq!(with(commands_off(ParsingStateDelta::new())), tree("n<>"));
+        assert_eq!(parse(parser(), input), tree("n<>"));
+    }
+
+    // The same where the delta of a value enters math mode, in a list that stands in text.
+    let math_value = || with_value_delta(list(), ParsingStateDelta::new().mode(Mode::Math));
+    let input = r"\kv[k={\t{\n}}]";
+    let tree = |n: &str| format!("kv<~[(('k') <'=' {{*t<{{{n}}}>}}>)]>");
+    let parser = math_value().with_content_state_delta(commands_off(ParsingStateDelta::new()));
+    assert_eq!(
+        parse(parser.without_content_state_delta_in_nested_groups(), input),
+        tree(r"'\n'")
+    );
+    assert_eq!(parse(math_value(), input), tree("n<>"));
+}
+
+/// The state of the groups in a value is not derived for a value without a group: here, this
+/// derivation would fail, because the delta of the value needs the content delta.
+#[test]
+fn a_value_without_groups_does_not_need_the_state_of_its_groups() {
+    let extra = Arc::new(Package::<Latexlike>::new("extra"));
+    let push = ParsingStateDelta::new().scope_op(ScopeOp::Push(extra));
+    let unload = ParsingStateDelta::new().scope_op(ScopeOp::Unload { name: "extra".into() });
+    let parser = || {
+        with_value_delta(list(), unload.clone())
+            .with_content_state_delta(push.clone())
+            .without_content_state_delta_in_nested_groups()
+    };
+    expect(parser(), r"[k=\b{a},l=]", "~[(('k') <'=' *b<{'a'}>>), (('l') <'='>)]", &[]);
+    for (input, tree) in [
+        ("[k={a}]", "~[(('k') <'=' {*'a'}>)]"),
+        ("[k=a{b}{c}]", "~[(('k') <'=' *'a' *{'b'} *{'c'}>)]"),
+    ] {
+        expect(parser(), input, tree, &["scope-op-failed @"]);
+    }
+}
+
+/// Content deltas of every kind, by name.
+fn content_deltas() -> Vec<(&'static str, ParsingStateDelta<Latexlike>)> {
+    let off = TokenRulesOverrides::<Latexlike>::default;
+    let groups = |groups| rules(TokenRulesOverrides { groups, ..off() });
+    let pairs = |pairs| groups(GroupOverrides { rules: Some(pairs), ..GroupOverrides::default() });
+    let commands = CommandOverrides::disable;
+    vec![
+        ("nothing", ParsingStateDelta::new()),
+        ("commands", rules(TokenRulesOverrides { commands: commands(), ..off() })),
+        ("groups", groups(GroupOverrides::disable())),
+        ("angles", pairs(vec![pair("<", ">")])),
+        ("brackets", pairs(vec![pair("{", "}"), pair("[", "]")])),
+        (
+            "temporary",
+            groups(GroupOverrides {
+                temporary: Some(vec![pair("<", ">")]),
+                ..GroupOverrides::default()
+            }),
+        ),
+        ("comments", rules(TokenRulesOverrides { comments: CommentOverrides::disable(), ..off() })),
+        (
+            "whitespace",
+            rules(TokenRulesOverrides { whitespace: WhitespaceOverrides::disable(), ..off() }),
+        ),
+        (
+            "paragraphs",
+            rules(TokenRulesOverrides { paragraphs: ParagraphOverrides::disable(), ..off() }),
+        ),
+        ("all", rules(TokenRulesOverrides::disable_all())),
+        ("math", ParsingStateDelta::new().mode(Mode::Math)),
+        (
+            "text",
+            rules(TokenRulesOverrides { commands: commands(), ..off() }).mode(Mode::Text),
+        ),
+        (
+            "failing",
+            ParsingStateDelta::new().scope_op(ScopeOp::Unload { name: "nowhere".into() }),
+        ),
+    ]
+}
+
+/// Lists in brackets and in braces, with both brace pairs for values.
+fn lists_of_every_form() -> Vec<KeyVals> {
+    let on = rules(TokenRulesOverrides {
+        commands: CommandOverrides { enabled: Some(true), ..CommandOverrides::default() },
+        ..TokenRulesOverrides::default()
+    });
+    let mut lists = Vec::new();
+    for group in [own(), class()] {
+        for trim in [true, false] {
+            let syntax = || Syntax {
+                trim_key_whitespace: trim,
+                trim_value_whitespace: trim,
+                ..Syntax::new(group.clone())
+            };
+            let in_braces = KeyVals::new(GroupType::Content, syntax())
+                .with_standalone_arguments_form(standalone_arguments_form());
+            for form in [list_with(syntax()), in_braces] {
+                let value = ArgumentSpec::new_unnamed(form.value_parser());
+                let nested = raw(braces()).without_content_state_delta_in_nested_groups();
+                let form = form
+                    .with_key("a", spec(nested))
+                    .with_key("b", Arc::new(value.with_state_delta(on.clone())))
+                    .with_key("é", code("m"));
+                lists.push(match trim {
+                    true => form.with_plain_form(Some(GroupType::Content)),
+                    false => form.require_adjacent(),
+                });
+            }
+        }
+    }
+    lists
+}
+
+/// `\kv` with a random argument, at times in math or in braces.
+fn random_argument(rng: &mut Rng) -> String {
+    const SOUP: [&str; 25] = [
+        "a", "b", "é", ",", "=", "=", ",", " ", "\n", "\n\n", "{", "}", "[", "]", "<", ">", "%c\n",
+        "\\", r"\b", r"\o", r"\n ", r"\kv", "$", "{x}", r"{\n}",
+    ];
+    let length = rng.below(16);
+    let soup: String = (0..length).map(|_| SOUP[rng.below(SOUP.len())]).collect();
+    let before = ["", "$", "{"][rng.below(3)];
+    let open = ["[", "{", ""][rng.below(3)];
+    let after = ["]", "}", "", "]$", "}}"][rng.below(5)];
+    format!(r"{before}\kv{open}{soup}{after}")
+}
+
+/// The laws of [`random_token_soup`] hold under every content delta.
+#[test]
+fn random_lists_under_every_content_delta() {
+    let mut rng = Rng(0xabcd_ef01_2345_6789);
+    for (name, delta) in content_deltas() {
+        for (i, parser) in lists_of_every_form().into_iter().enumerate() {
+            let mut parser = parser.with_content_state_delta(delta.clone());
+            if i % 3 != 0 {
+                parser = parser.without_content_state_delta_in_nested_groups();
+            }
+            let packages = vec![minilatex_package(), Arc::new(package(spec(parser)))];
+            for _ in 0..40 {
+                let input = random_argument(&mut rng);
+                println!("{name} {i} {input:?}"); // shown if the test fails
+                probe_in(packages.clone(), &input);
+            }
+        }
+    }
+}
+
+/// A tolerant parser for `\kv` with the argument `parser`. If `bare`, the language does not
+/// declare the braces.
+fn tolerant(parser: KeyVals, bare: bool) -> Language<Latexlike> {
+    let packages = vec![minilatex_package(), Arc::new(package(spec(parser)))];
+    if !bare {
+        return language(Recovery::Tolerant, packages);
+    }
+    let parentheses = rules(TokenRulesOverrides {
+        groups: GroupOverrides {
+            rules: Some(vec![pair("(", ")")]),
+            ..GroupOverrides::default()
+        },
+        ..TokenRulesOverrides::default()
+    });
+    let state = ParsingState::lang_initial_with_packages(packages).unwrap();
+    let state = state.derived(&parentheses).unwrap();
+    Language::new(LatexlikeDriver::new(Recovery::Tolerant), state)
+        .with_descent_guard_init(StdDescentGuardInit::depth_limit(200))
+}
+
+/// The nodes below `node`, each with its mode and its token rules, except for groups.
+fn states_below(node: NodeRef<'_, Latexlike>) -> Vec<String> {
+    node.descendants()
+        .map(|n| match n.kind() {
+            NodeKind::Group(_) => dump(n),
+            _ => {
+                let state = n.parsing_state();
+                format!("{} {:?} {:?}", dump(n), state.mode(), state.rules())
+            }
+        })
+        .collect()
+}
+
+/// Without a content delta, the setting for nested groups changes nothing; nor does it with
+/// a delta that changes nothing.
+#[test]
+fn the_setting_for_nested_groups_alone_changes_nothing() {
+    let mut rng = Rng(0x1357_9bdf_0246_8ace);
+    let count = lists_of_every_form().len();
+    for (i, bare) in (0..count).flat_map(|i| [(i, false), (i, true)]) {
+        let parser = || lists_of_every_form().remove(i);
+        let nothing = || parser().with_content_state_delta(ParsingStateDelta::new());
+        let languages = [
+            parser(),
+            parser().without_content_state_delta_in_nested_groups(),
+            nothing(),
+            nothing().without_content_state_delta_in_nested_groups(),
+        ]
+        .map(|parser| tolerant(parser, bare));
+        for _ in 0..100 {
+            let input = random_argument(&mut rng);
+            let [expected, others @ ..] = languages.each_ref().map(|language| {
+                let result = run(language, &input).unwrap();
+                (states_below(result.tree.root()), diagnostics(&result))
+            });
+            for other in others {
+                assert_eq!(other, expected, "{i} {bare} {input:?}");
+            }
+        }
+    }
+}
+
+/// A nested group that is read without the content delta is the group of a list without
+/// this delta, down to the states of its nodes.
+///
+/// One combination is excluded: a list in math whose content delta leaves math mode, and a
+/// group in a value whose own delta has the event that leaves math mode. The event then returns
+/// to the content of the list, with the content delta, and without this delta to the text
+/// around the list. (No group here has such an event inside it, which would do the same.)
+#[test]
+fn a_nested_group_without_the_content_delta_is_that_of_a_list_without_it() {
+    const INNER: [&str; 17] = [
+        "a", ",", "=", " ", "\n\n", "%c]}\n", "[", "]", "(", ")", "<", ">", r"\n ", r"\b{x]}",
+        "{y]}", "$u$", r"\o[,]",
+    ];
+    let values: [fn() -> ParsingStateDelta<Latexlike>; 4] = [
+        ParsingStateDelta::new,
+        || ParsingStateDelta::new().event(Event::ExitMathContext),
+        || ParsingStateDelta::new().mode(Mode::Math),
+        || {
+            rules(TokenRulesOverrides {
+                comments: CommentOverrides::disable(),
+                ..TokenRulesOverrides::default()
+            })
+        },
+    ];
+    let mut rng = Rng(0x7777_1234_5678_9abc);
+    let mut compared = 0;
+    for (name, delta) in content_deltas() {
+        for (value, group, bare) in values.iter().flat_map(|value| {
+            [(value, own(), false), (value, own(), true), (value, class(), false)]
+        }) {
+            let without = || {
+                let list = list_with(Syntax::new(group.clone()));
+                with_value_delta(list.with_plain_form(Some(GroupType::Content)), value())
+            };
+            let with = without()
+                .with_content_state_delta(delta.clone())
+                .without_content_state_delta_in_nested_groups();
+            let languages = [tolerant(with, bare), tolerant(without(), bare)];
+            for shape in ["k#", "k=#", "k=a#", "#", "k={a}x#", "k=a{b}#"] {
+                let inner: String =
+                    (0..rng.below(7)).map(|_| INNER[rng.below(INNER.len())]).collect();
+                for math in ["", "$"] {
+                    let content_leaves_math = math == "$" && delta.mode == Some(Mode::Text);
+                    let in_value = ["k=#", "k=a#", "k=a{b}#"].contains(&shape);
+                    if content_leaves_math && in_value && !value().events.is_empty() {
+                        continue;
+                    }
+                    let before = format!(r"{math}\kv[{}", shape.trim_end_matches('#'));
+                    let input = format!("{before}{{{inner}}}]{math}");
+                    let [with, without] = languages.each_ref().map(|language| {
+                        let result = run(language, &input).unwrap();
+                        let group = result.tree.root().descendants().find(|n| {
+                            n.span().start() == before.len()
+                                && n.group_delimiters().is_some_and(|(open, _)| open == "{")
+                        });
+                        group.map(|group| (dump(group), states_below(group)))
+                    });
+                    // Under some deltas, or without a declaration, a brace is a character.
+                    if let (Some(with), Some(without)) = (with, without) {
+                        compared += 1;
+                        assert_eq!(with, without, "{name} {bare} {input:?}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(compared > 1000, "{compared}");
 }
 
 // --- hidden separators -----------------------------------------------------------------------------------
