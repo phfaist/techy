@@ -466,7 +466,7 @@ It passes the answer and its argument specs to
 [`StandaloneArgumentsSpec::new`](crate::core::specs::StandaloneArgumentsSpec::new),
 and stages the callable node with
 [`ParseContext::stage_node`](crate::core::constructs::ParseContext::stage_node),
-because there is no trigger token.
+because there are no tokens that initiate the call (such as a command or specials).
 
 The standard invocation parser and
 [`parse_declared_arguments`](crate::core::constructs::parse_declared_arguments)

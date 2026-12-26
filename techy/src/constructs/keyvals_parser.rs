@@ -334,9 +334,9 @@ pub enum KeyValsValueGroup<L: Lang> {
 /// What a language records on a callable node that stands for arguments without an
 /// invocation, such as the value of a [`KeyValsArgumentParser`] entry.
 ///
-/// Such a node has an empty name and a [`StandaloneArgumentsSpec`]. Its callable type and
-/// its invocation syntax belong to the vocabulary of the language, so the language supplies
-/// them here. For a language of the latexlike family, use
+/// Such a node has an empty name and a [`StandaloneArgumentsSpec`]. The
+/// language supplies the callable type and the invocation syntax here. For a
+/// language of the latexlike family, use
 /// [`standalone_arguments_form`](crate::latexlike::standalone_arguments_form).
 pub struct StandaloneArgumentsForm<L: Lang> {
     /// The callable type of the node ([`CallableData::callable_type`]).
